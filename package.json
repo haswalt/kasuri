@@ -33,8 +33,8 @@
   "type": "module",
   "private": true,
   "devDependencies": {
-    "wrangler": "^4.166.0",
-    "workerd": "1.20261121.1"
+    "wrangler": "^4.171.0",
+    "workerd": "1.20261203.1"
   },
   "cloudflare": {
     "bindings": {
