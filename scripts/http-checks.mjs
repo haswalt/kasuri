@@ -65,10 +65,18 @@ export async function checkHttp(origin){
  run = await finish(await start('simulation'))
  assert.equal(run.status, 'succeeded')
  await workflow({url:'https://fixture.example/auth',authentication:'basic',username:'api-user',passwordSecret:'not_configured'});run=await finish(await start());assert.equal(run.status,'failed');assert.equal(run.nodes.find(n=>n.id==='http').error,'missing_input')
+ // Installation secrets go only where the operator bound them: not to another host,
+ // and an unbound (plain) alias nowhere while egress is unrestricted.
+ for (const [url, header] of [['https://elsewhere.example/bearer', { $secret: 'bearer' }], ['https://fixture.example/bearer', { $secret: 'incoming_key' }]]) {
+  await workflow({ url, headers: { Authorization: header } })
+  run = await finish(await start())
+  assert.equal(run.status, 'failed', url)
+  assert.equal(run.nodes.find(n => n.id === 'http').error, 'egress_denied', url)
+ }
  await workflow({url:'https://fixture.example/slow',timeoutMs:100});run=await finish(await start());assert.equal(run.status,'failed');assert.equal(run.nodes.find(n=>n.id==='http').error,'timeout')
  await workflow({url:'https://fixture.example/slow'});run=await start();await sleep(300);await api(`runs/${run.id}/cancel`,'POST');await sleep(1700);run=await api('runs/'+run.id);assert.equal(run.status,'cancelled')
  await workflow({url:'https://unapproved.example/never-called',simulationResponse:{status:200,body:{simulated:true}}});run=await start('simulation');assert.equal(run.status,'succeeded');assert.deepEqual(run.nodes.find(n=>n.id==='http').output.body,{simulated:true})
- console.log('HTTP checks passed: custom authentication validation and dispatch, workspace vault lifecycle and origin checks, response redaction, retries, redirects, response bounds, cancellation and offline simulation.')
+ console.log('HTTP checks passed: custom authentication validation and dispatch, workspace vault lifecycle and origin checks, installation secrets bound to their origins, response redaction, retries, redirects, response bounds, cancellation and offline simulation.')
 }
 
 export async function checkRestrictedHttp(origin){

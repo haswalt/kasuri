@@ -104,8 +104,13 @@ impl WorkflowWorkspace {
                     .map(|s| s.to_string())
                     .or_else(|_| self.env.var("HTTP_SECRETS").map(|s| s.to_string()))
                     .unwrap_or_default();
+                // Plain or origin-bound entries both sign inbound webhooks.
                 let secrets: std::collections::BTreeMap<String, String> =
-                    serde_json::from_str(&raw).unwrap_or_default();
+                    connectors_http::installation_secrets(&raw)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(alias, secret)| (alias, secret.value))
+                        .collect();
                 let timestamp = req.headers().get("X-Kasuri-Timestamp")?.unwrap_or_default();
                 let supplied = req.headers().get("X-Kasuri-Signature")?.unwrap_or_default();
                 secrets.get(signing_secret).is_some_and(|secret| {

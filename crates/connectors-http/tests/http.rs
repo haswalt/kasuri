@@ -197,3 +197,35 @@ fn redaction_does_not_reprocess_replacement_markers_or_expand_recursively() {
         json!({"text":"[REDACTED][REDACTED][REDACTED]","[REDACTED]":"[REDACTED]"})
     );
 }
+
+#[test]
+fn installation_secrets_bind_to_origins_or_require_an_egress_allow_list() {
+    use connectors_http::installation_secrets;
+    let secrets = installation_secrets(
+        r#"{"legacy":"Bearer plain","bound":{"value":"Bearer bound","origins":["https://api.example.com"]}}"#,
+    )
+    .unwrap();
+    let bound = &secrets["bound"];
+    assert_eq!(bound.value, "Bearer bound");
+    assert!(bound.sendable_to("https://api.example.com", ""));
+    assert!(!bound.sendable_to("https://attacker.example", ""));
+    assert!(!bound.sendable_to("https://attacker.example", "attacker.example"));
+    // A plain string isn't bound: only an operator-restricted egress list makes
+    // sending it safe.
+    let legacy = &secrets["legacy"];
+    assert!(!legacy.sendable_to("https://attacker.example", ""));
+    assert!(legacy.sendable_to("https://api.example.com", "api.example.com"));
+    // Malformed bindings are errors, never silently unbound.
+    for raw in [
+        r#"{"x":{"value":"v"}}"#,
+        r#"{"x":{"value":"v","origins":[]}}"#,
+        r#"{"x":{"value":"v","origins":["http://api.example.com"]}}"#,
+        r#"{"x":{"value":"v","origins":["https://api.example.com/path"]}}"#,
+        r#"{"x":{"origins":["https://api.example.com"]}}"#,
+        r#"{"x":1}"#,
+        r#"[]"#,
+    ] {
+        assert!(installation_secrets(raw).is_err(), "{raw}");
+    }
+    assert!(installation_secrets("").unwrap().is_empty());
+}
