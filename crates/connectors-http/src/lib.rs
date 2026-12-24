@@ -570,6 +570,67 @@ pub fn response(
     }
     Outcome::success(output)
 }
+/// The delay an HTTP `Retry-After` value asks for: delay-seconds, or an
+/// IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) relative to `now_ms`. A date in
+/// the past asks for no delay. Other forms are ignored.
+pub fn retry_after_ms(value: &str, now_ms: u64) -> Option<u64> {
+    let value = value.trim();
+    if !value.is_empty() && value.len() <= 10 && value.bytes().all(|b| b.is_ascii_digit()) {
+        return value.parse::<u64>().ok()?.checked_mul(1000);
+    }
+    let parts: Vec<&str> = value.split_ascii_whitespace().collect();
+    let [weekday, day, month, year, time, "GMT"] = parts.as_slice() else {
+        return None;
+    };
+    if weekday.len() != 4 || !weekday.ends_with(',') || day.len() != 2 || year.len() != 4 {
+        return None;
+    }
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|m| m == month)? as i64
+        + 1;
+    let number = |s: &str| -> Option<i64> {
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| s.parse().ok())?
+    };
+    let (day, year) = (number(day)?, number(year)?);
+    let clock: Vec<&str> = time.split(':').collect();
+    let [hour, minute, second] = clock.as_slice() else {
+        return None;
+    };
+    let (hour, minute, second) = (number(hour)?, number(minute)?, number(second)?);
+    if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // Days since 1970-01-01 for a proleptic Gregorian date (H. Hinnant).
+    let (y, m) = if month <= 2 {
+        (year - 1, month + 9)
+    } else {
+        (year, month - 3)
+    };
+    let era = y.div_euclid(400);
+    let year_of_era = y - era * 400;
+    let day_of_year = (153 * m + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let at_ms = ((days * 86_400 + hour * 3600 + minute * 60 + second) * 1000).max(0) as u64;
+    Some(at_ms.saturating_sub(now_ms))
+}
+/// Attach an upstream's `Retry-After` to a retryable failure.
+pub fn with_retry_after(outcome: Outcome, header: Option<&str>, now_ms: u64) -> Outcome {
+    match (
+        outcome,
+        header.and_then(|value| retry_after_ms(value, now_ms)),
+    ) {
+        (Outcome::Failed { failure }, Some(delay)) if failure.retryable => Outcome::Failed {
+            failure: failure.with_retry_after(delay),
+        },
+        (outcome, _) => outcome,
+    }
+}
 pub fn simulate(task: &Task) -> Outcome {
     let spec = match validate(task) {
         Ok(v) => v,
@@ -596,16 +657,31 @@ pub fn simulate(task: &Task) -> Outcome {
     } else {
         body.to_string().into_bytes()
     };
-    response(
-        task,
-        &spec,
-        status as u16,
-        Some(if spec.response_type == "json" {
-            "application/json"
-        } else {
-            "text/plain"
-        }),
-        &bytes,
+    // A fixture can rehearse `Retry-After` in delay-seconds; simulations have no
+    // wall clock to compare a date with.
+    let retry_after = mock
+        .get("headers")
+        .and_then(Value::as_object)
+        .and_then(|headers| {
+            headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+        })
+        .and_then(|(_, value)| value.as_str());
+    with_retry_after(
+        response(
+            task,
+            &spec,
+            status as u16,
+            Some(if spec.response_type == "json" {
+                "application/json"
+            } else {
+                "text/plain"
+            }),
+            &bytes,
+        ),
+        retry_after.filter(|value| value.trim().bytes().all(|b| b.is_ascii_digit())),
+        0,
     )
 }
 pub fn manifest() -> NodeManifest {

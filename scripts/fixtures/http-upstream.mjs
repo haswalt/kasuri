@@ -2,6 +2,8 @@
 const itemAttempts=new Map()
 const barriers=new Map()
 let retryCount=0
+// When /retry-after first refused a request, to report how long the retry waited.
+let throttledAt=0
 let nextMcpSession=0
 const mcpSessions=new Map()
 async function mcp(request, portal = false) {
@@ -127,6 +129,11 @@ export default {async fetch(request, env){
  if(url.pathname==='/invalid')return new Response('not JSON')
  if(url.pathname==='/slow')await new Promise(r=>setTimeout(r,1500))
  if(url.pathname==='/retry'&&++retryCount===1)return new Response('upstream-secret',{status:429})
+ if(url.pathname==='/retry-after'){
+  if(!throttledAt){throttledAt=Date.now();return new Response('slow down',{status:429,headers:{'Retry-After':'1'}})}
+  const waitedMs=Date.now()-throttledAt;throttledAt=0;return Response.json({waitedMs})
+ }
+ if(url.pathname==='/retry-after-long')return new Response('come back later',{status:503,headers:{'Retry-After':'60'}})
  if(url.pathname==='/echo')return Response.json({method:request.method,body:await request.json(),query:url.searchParams.get('q'),key:request.headers.get('idempotency-key')},{headers:{'Set-Cookie':'secret=never-store'}})
  return Response.json({items:[{name:'B',active:true},{name:'A',active:false},{name:'A',active:true}]})
 }}

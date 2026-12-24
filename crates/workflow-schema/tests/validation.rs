@@ -70,8 +70,27 @@ fn backoff_saturates_without_overflow() {
         max_attempts: 10,
         delay_ms: u64::MAX / 2,
         max_delay_ms: u64::MAX,
+        jitter: false,
     };
     assert_eq!(policy.backoff_ms(1), u64::MAX / 2);
     assert_eq!(policy.backoff_ms(100), u64::MAX);
     assert_eq!(RetryPolicy::default().backoff_ms(10), 60_000);
+}
+#[test]
+fn jitter_is_off_by_default_and_omitted_when_off() {
+    let policy = RetryPolicy::default();
+    assert_eq!(policy.retry_delay_ms(1, "run/node"), policy.backoff_ms(1));
+    assert!(!serde_json::to_string(&policy).unwrap().contains("jitter"));
+    let jittered = RetryPolicy {
+        jitter: true,
+        ..RetryPolicy::default()
+    };
+    assert!(
+        serde_json::to_string(&jittered)
+            .unwrap()
+            .contains("\"jitter\":true")
+    );
+    let delay = jittered.retry_delay_ms(1, "run/node");
+    assert!((500..=1000).contains(&delay));
+    assert_eq!(delay, jittered.retry_delay_ms(1, "run/node"));
 }

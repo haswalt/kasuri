@@ -858,9 +858,21 @@ impl Run {
                         failure,
                         attempts: task.attempt,
                     }
-                } else if failure.retryable && task.attempt < task.node.retry.max_attempts {
+                } else if failure.retryable
+                    && task.attempt < task.node.retry.max_attempts
+                    // An upstream that asks for longer than the node may wait
+                    // isn't retried early: the node fails instead.
+                    && failure
+                        .retry_after_ms
+                        .is_none_or(|delay| delay <= task.node.retry.max_delay_ms)
+                {
+                    let backoff = task
+                        .node
+                        .retry
+                        .retry_delay_ms(task.attempt, &format!("{}/{}", self.id, task.node.id));
                     NodeState::Retry {
-                        at_ms: now_ms.saturating_add(task.node.retry.backoff_ms(task.attempt)),
+                        at_ms: now_ms
+                            .saturating_add(backoff.max(failure.retry_after_ms.unwrap_or(0))),
                         attempts: task.attempt,
                     }
                 } else if self
@@ -872,6 +884,9 @@ impl Run {
                     let mut output = json!({"error": {"code": failure.code}});
                     if let Some(detail) = failure.detail {
                         output["error"]["detail"] = json!(detail);
+                    }
+                    if let Some(delay) = failure.retry_after_ms.filter(|_| failure.retryable) {
+                        output["error"]["retryAfterMs"] = json!(delay);
                     }
                     NodeState::Succeeded {
                         output,
