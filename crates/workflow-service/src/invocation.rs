@@ -527,6 +527,7 @@ impl Workspace {
             run_id: run.id().into(),
             run_status: Some(run.status()),
             summary: Some(crate::run_summary(&run)),
+            restored: Default::default(),
         };
         child_record.advance(time)?;
         let child = Child {

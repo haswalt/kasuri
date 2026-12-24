@@ -206,6 +206,33 @@ pub struct RunRecord {
     /// checkpoint. Absent on records stored before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<Value>,
+    /// The engine state this record last stored or restored, for the checkpoint
+    /// it was built from, so one request doesn't decode the same checkpoint
+    /// again (a start stores the run, then answers with its view). Never stored;
+    /// dropped on commit.
+    #[serde(skip)]
+    pub(crate) restored: RestoredRun,
+}
+
+/// A run restored from (or stored as) a checkpoint, keyed by that checkpoint's
+/// hash. Clones share nothing: a cloned record restores again.
+#[derive(Default)]
+pub(crate) struct RestoredRun(std::cell::RefCell<Option<(u64, Run)>>);
+impl Clone for RestoredRun {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl std::fmt::Debug for RestoredRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RestoredRun")
+    }
+}
+fn checkpoint_hash(checkpoint: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    checkpoint.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The parts of a run's list entry that come from its engine state: workflow,
@@ -250,11 +277,29 @@ fn node_views(run: &Run, summary: bool) -> Vec<Value> {
 }
 impl RunRecord {
     fn restore(&self) -> Result<Run, ApiError> {
-        Run::restore(&self.checkpoint).map_err(|_| error(500, "Invalid stored run checkpoint"))
+        let hash = checkpoint_hash(&self.checkpoint);
+        if let Some((_, run)) = self
+            .restored
+            .0
+            .borrow()
+            .as_ref()
+            .filter(|(h, _)| *h == hash)
+        {
+            return Ok(run.clone());
+        }
+        let run = Run::restore(&self.checkpoint)
+            .map_err(|_| error(500, "Invalid stored run checkpoint"))?;
+        *self.restored.0.borrow_mut() = Some((hash, run.clone()));
+        Ok(run)
+    }
+    /// Drop the restored engine state kept for this request.
+    pub(crate) fn forget_restored(&self) {
+        self.restored.0.borrow_mut().take();
     }
     /// Persist the engine state and refresh the cached ID and status together.
     fn store(&mut self, run: &Run, status: u16) -> Result<(), ApiError> {
         self.checkpoint = run.checkpoint().map_err(|e| error(status, e.to_string()))?;
+        *self.restored.0.borrow_mut() = Some((checkpoint_hash(&self.checkpoint), run.clone()));
         self.summary = Some(run_summary(run));
         self.run_id = run.id().into();
         self.run_status = Some(run.status());
@@ -1334,6 +1379,7 @@ impl Workspace {
             run_id: run.id().into(),
             run_status: Some(run.status()),
             summary: Some(crate::run_summary(&run)),
+            restored: RestoredRun::default(),
         })
     }
     pub fn record_audit(
