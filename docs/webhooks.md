@@ -1,6 +1,6 @@
 # Webhook triggers
 
-Webhook triggers accept JSON POSTs and start durable runs of a published workflow. The Rust/Wasm implementation works on Cloudflare. New triggers default to **no authentication**; protection is an explicit choice.
+Webhook triggers accept HTTP requests (POST by default) and start durable runs of a published workflow. The Rust/Wasm implementation works on Cloudflare. New triggers default to **no authentication**; protection is an explicit choice.
 
 ## Configure an endpoint
 
@@ -48,7 +48,7 @@ Signature checks bind the timestamp and payload and compare signatures in consta
 
 ## Delivery and retries
 
-The accepted JSON value becomes workflow input directly. Authentication headers, consumed query credentials, signatures and cookies are not copied into run inputs. Use **Request Context** to read the immutable trigger body or selected metadata after other nodes transform the payload. Configurable methods/parsers/CORS remain planned.
+The accepted JSON value becomes workflow input directly. Authentication headers, consumed query credentials, signatures and cookies are not copied into run inputs. Use **Request Context** to read the immutable trigger body or selected metadata after other nodes transform the payload. Decode other body formats with Request Context `raw_body` and [Parse Body](parsing.md).
 
 A successful response is `202 Accepted`:
 
@@ -60,7 +60,22 @@ Acceptance means the run is durably saved, not that every node succeeded. Inspec
 
 Engine effect recovery remains idempotent: recovering one persisted data task does not repeat its write. This is separate from deciding whether two incoming events represent the same business event. Timestamp windows limit signature age, but do not make repeated authenticated requests duplicates.
 
-Payloads must be JSON and at most 32 KiB. Invalid credentials/signatures return `401`; inactive/rotated endpoints return `404`; unsupported methods/content types return `405`/`415`; oversized bodies return `413`; invalid JSON returns `400`. Active-run/checkpoint budgets still apply and can reject a delivery with `429`/`413`. Retry according to the workflow's business policy rather than assuming an event ID suppresses another run.
+Payloads must be at most 32 KiB. Invalid credentials/signatures return `401`; inactive/rotated endpoints return `404`; methods the trigger doesn't accept return `405` with an `Allow` header; oversized bodies return `413`; invalid JSON returns `400`. Active-run/checkpoint budgets still apply and can reject a delivery with `429`/`413`. Retry according to the workflow's business policy rather than assuming an event ID suppresses another run.
+
+## Methods and browser access
+
+`methods` lists the HTTP methods a trigger accepts: any of `GET`, `POST`, `PUT`, `PATCH` and `DELETE`. Without it, the trigger accepts `POST` only, as before. Use `GET` for providers that verify an endpoint with a challenge query (`?challenge=...`): a bodyless GET or DELETE starts the run with `null` input, and Request Context `metadata` reports the method and selected query parameters. Authentication applies to every accepted method.
+
+`corsOrigins` lists the websites that may call the webhook from a browser: exact origins such as `https://app.example.com` (HTTPS, or HTTP on `localhost`/`127.0.0.1` for development), or `["*"]` alone for any site. Without it, browsers can still send requests but can't read the responses or pass a preflight. For an allowed origin:
+
+- `OPTIONS` preflights for an accepted method return `204` with `Access-Control-Allow-Methods`, `Access-Control-Allow-Headers` (`Authorization`, `Content-Type` and the `X-Kasuri-*` signature headers) and a 10-minute `Access-Control-Max-Age`. Other origins or methods get `403`.
+- Responses, including Respond to Webhook responses and errors, carry `Access-Control-Allow-Origin` and `Vary: Origin`.
+
+No credentials mode is offered: cookies are never accepted on webhook URLs. A public endpoint with `["*"]` lets any website start runs, so keep a bearer or HMAC mode on endpoints whose runs have side effects. Both settings are read from the published trigger, and publishing rejects invalid values.
+
+```json
+{"type":"Webhook","config":{"authentication":"bearer","methods":["GET","POST"],"corsOrigins":["https://app.example.com"]}}
+```
 
 ## Respond to Webhook
 
@@ -129,11 +144,12 @@ All deployments adopt independent deliveries: the old automatic event-ID dedupli
 | --- | --- | --- |
 | GET | `/api/workflows/:id/webhook` | Read endpoint metadata/relative URL; no key |
 | POST | `/api/workflows/:id/webhook/rotate` | Create/rotate endpoint; return a bearer/query key once when needed |
-| POST | Generated `/hooks/...` URL | Deliver an external event under the published auth policy |
+| POST (or the trigger's `methods`) | Generated `/hooks/...` URL | Deliver an external event under the published auth policy |
+| OPTIONS | Generated `/hooks/...` URL | CORS preflight for the trigger's `corsOrigins` |
 
 Management routes retain installation authentication, ownership/membership checks and CSRF protection. Producers need no management cookies or administrator password. A public routing ID is not a management capability. Keep the session-auth SQLite table with backups; sender-supplied management headers cannot grant access.
 
-`pnpm test:runtime` covers public/bearer/query authentication, both HMAC formats, absent/repeated event IDs, independent deliveries across restart, immutable live auth, rotation, bounds, management-session isolation and Webhook → HTTP → Filter execution. No deployment IDs or private keys are shipped with the project.
+`pnpm test:runtime` covers public/bearer/query authentication, both HMAC formats, absent/repeated event IDs, independent deliveries across restart, configured methods, CORS preflights and headers, immutable live auth, rotation, bounds, management-session isolation and Webhook → HTTP → Filter execution. No deployment IDs or private keys are shipped with the project.
 
 ### Body formats
 

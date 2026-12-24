@@ -44,4 +44,4 @@ No network, filesystem, secrets or executable code are available to a validation
 
 Run now/Simulate preview the missing-header `400` path without opening a webhook or requiring configuration. To try real requests, generate this installation's endpoint and publish. Send JSON with `X-Event-Type: order.created` and body `{"eventId":"order-123","amount":10}`. The first event returns `201`; the same ID returns `409` until its 60-second claim expires. Invalid headers/body return workflow-selected `400`s. This example does not reset real claims. All example values are synthetic and no credentials or deployment URLs are embedded.
 
-Schema validation does not parse XML or raw request text. Webhook ingress currently parses JSON; additional parsers/methods remain separate planned work.
+Schema validation does not parse XML or raw request text. Webhook ingress decodes JSON bodies; decode other formats with Request Context `raw_body` and [Parse Body](parsing.md). Webhook methods and CORS are configured on the trigger ([webhooks](webhooks.md#methods-and-browser-access)).
