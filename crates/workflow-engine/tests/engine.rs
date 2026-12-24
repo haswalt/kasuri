@@ -360,3 +360,76 @@ fn effect_keys_do_not_collide_for_ids_containing_separators() {
         task(&mut second, 0).idempotency_key
     );
 }
+
+fn throttled(delay_ms: u64) -> Outcome {
+    Outcome::Failed {
+        failure: Failure::new(FailureCode::External, true).with_retry_after(delay_ms),
+    }
+}
+#[test]
+fn retries_wait_at_least_as_long_as_the_upstream_asks() {
+    let mut workflow = single();
+    workflow.nodes[0].retry.max_attempts = 3;
+    let mut run = run(workflow);
+    // Longer than the 1 s backoff: the upstream's delay wins.
+    let first = task(&mut run, 0);
+    run.complete(&first.id, throttled(5_000), 0).unwrap();
+    assert_eq!(run.next(0).unwrap(), Dispatch::SleepUntil(5_000));
+    // Shorter than the 2 s backoff: the backoff wins.
+    let second = task(&mut run, 5_000);
+    run.complete(&second.id, throttled(500), 5_000).unwrap();
+    assert_eq!(run.next(5_000).unwrap(), Dispatch::SleepUntil(7_000));
+}
+#[test]
+fn an_upstream_asking_for_longer_than_the_node_may_wait_is_not_retried_early() {
+    let workflow = Workflow::from_json(r#"{"schemaVersion":1,"id":"t","name":"T","nodes":[
+        {"id":"start","type":"Manual Trigger","label":"Start","config":{}},
+        {"id":"fetch","type":"HTTP Request","label":"Fetch","config":{"url":"https://api.example.com/a"},"retry":{"maxAttempts":5,"delayMs":1000,"maxDelayMs":10000}},
+        {"id":"later","type":"Map / Transform","label":"Later","config":{}}],
+        "edges":[{"id":"a","source":"start","target":"fetch"},{"id":"b","source":"fetch","target":"later","sourcePort":"error"}]}"#).unwrap();
+    let mut run = run(workflow);
+    complete(&mut run, 0);
+    let fetch = task(&mut run, 0);
+    run.complete(&fetch.id, throttled(60_000), 0).unwrap();
+    // No retry: the error port gets the requested delay to act on.
+    let NodeState::Succeeded {
+        output,
+        port,
+        attempts,
+    } = &run.nodes()["fetch"]
+    else {
+        panic!("expected the error port, got {:?}", run.nodes()["fetch"]);
+    };
+    assert_eq!((port.as_str(), *attempts), ("error", 1));
+    assert_eq!(output["error"]["retryAfterMs"], 60_000);
+}
+#[test]
+fn jittered_retries_are_spread_but_repeatable() {
+    let mut workflow = single();
+    workflow.nodes[0].retry.max_attempts = 2;
+    workflow.nodes[0].retry.delay_ms = 10_000;
+    workflow.nodes[0].retry.jitter = true;
+    let retry_at = |id: &str| {
+        let mut run = Run::new(id, workflow.clone(), Value::Null, 0, Limits::default()).unwrap();
+        let first = task(&mut run, 0);
+        run.complete(
+            &first.id,
+            Outcome::Failed {
+                failure: Failure::new(FailureCode::External, true),
+            },
+            0,
+        )
+        .unwrap();
+        match run.next(0).unwrap() {
+            Dispatch::SleepUntil(at) => at,
+            other => panic!("expected a retry, got {other:?}"),
+        }
+    };
+    let delays: Vec<u64> = (0..20).map(|i| retry_at(&format!("run-{i}"))).collect();
+    assert!(
+        delays.iter().all(|d| (5_000..=10_000).contains(d)),
+        "{delays:?}"
+    );
+    assert!(delays.iter().any(|d| *d != delays[0]), "spread across runs");
+    assert_eq!(retry_at("run-3"), delays[3], "the same for the same run");
+}

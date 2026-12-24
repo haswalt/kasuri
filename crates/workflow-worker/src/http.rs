@@ -181,7 +181,11 @@ async fn request(task: &Task, spec: &RequestSpec, signal: &AbortSignal) -> Resul
         .await?;
     let status = response.status_code();
     if !(200..300).contains(&status) {
-        return Ok(connectors_http::response(task, spec, status, None, &[]));
+        return Ok(connectors_http::with_retry_after(
+            connectors_http::response(task, spec, status, None, &[]),
+            response.headers().get("Retry-After")?.as_deref(),
+            Date::now().as_millis(),
+        ));
     }
     if response
         .headers()

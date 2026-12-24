@@ -1,5 +1,6 @@
 import { Button } from '../design/ui'
 import { styles } from '../design/styles'
+import { css } from '../../styled-system/css'
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import type { Workflow } from '../lib/workflows'
 import { removeNode, validateWorkflow } from '../lib/workflows'
@@ -871,12 +872,13 @@ export function WorkflowEditor({
                           min={key === 'maxAttempts' ? 1 : 0}
                           value={
                             node.retry?.[
-                              key as keyof NonNullable<typeof node.retry>
+                              key as 'maxAttempts' | 'delayMs' | 'maxDelayMs'
                             ] ?? fallback
                           }
                           onChange={(e) =>
                             editNode({
                               retry: {
+                                ...node.retry,
                                 maxAttempts: node.retry?.maxAttempts ?? 1,
                                 delayMs: node.retry?.delayMs ?? 1000,
                                 maxDelayMs: node.retry?.maxDelayMs ?? 60000,
@@ -886,7 +888,26 @@ export function WorkflowEditor({
                           }
                         />
                       </label>
-                    ))}
+                    )).concat(
+                      <label key="jitter" className={css({ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: '10px' })} title="Retry each run at a different point between half and all of the delay, so runs that failed together don't all retry at once. A Retry-After from the service is always honoured.">
+                        <input
+                          type="checkbox"
+                          className={css({ width: '16px', height: '16px', flexShrink: 0 })}
+                          checked={node.retry?.jitter ?? false}
+                          onChange={(e) =>
+                            editNode({
+                              retry: {
+                                maxAttempts: node.retry?.maxAttempts ?? 1,
+                                delayMs: node.retry?.delayMs ?? 1000,
+                                maxDelayMs: node.retry?.maxDelayMs ?? 60000,
+                                ...(e.target.checked ? { jitter: true } : {})
+                              }
+                            })
+                          }
+                        />
+                        Spread retries (jitter)
+                      </label>
+                    )}
                   </>
                 ) : (
                   <>

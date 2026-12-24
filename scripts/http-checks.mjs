@@ -12,6 +12,18 @@ export async function checkHttp(origin){
  await workflow({},[{id:'filter',type:'Filter',label:'Active only',config:{arrayPointer:'/body/items',pointer:'/active',equals:'true'}},{id:'sort',type:'Sort',label:'Sort names',config:{pointer:'/name'}}]);let run=await finish(await start());assert.equal(run.status,'succeeded',JSON.stringify(run));assert.deepEqual(run.nodes.find(n=>n.id==='sort').output,[{name:'A',active:true},{name:'B',active:true}])
  await workflow({url:'https://fixture.example/echo',method:'POST',body:{record:{$input:'/name'}},query:{q:{$input:'/name'}}});run=await finish(await start());assert.equal(run.status,'succeeded');const output=run.nodes.find(n=>n.id==='http').output;assert.equal(output.body.method,'POST');assert.deepEqual(output.body.body,{record:'Ada'});assert.equal(output.body.query,'Ada');assert.ok(output.body.key);assert.equal('headers' in output,false)
  await workflow({url:'https://fixture.example/retry'},[],{maxAttempts:2,delayMs:50,maxDelayMs:50});run=await finish(await start());assert.equal(run.status,'succeeded');assert.equal(run.nodes.find(n=>n.id==='http').attempts,2)
+ // Retry-After: the retry waits at least as long as the upstream asked (1 s,
+ // well past the 50 ms backoff)...
+ await workflow({ url: 'https://fixture.example/retry-after' }, [], { maxAttempts: 2, delayMs: 50, maxDelayMs: 5000 })
+ run = await finish(await start())
+ assert.equal(run.status, 'succeeded')
+ assert.equal(run.nodes.find(n => n.id === 'http').attempts, 2)
+ assert.ok(run.nodes.find(n => n.id === 'http').output.body.waitedMs >= 950, JSON.stringify(run.nodes.find(n => n.id === 'http').output))
+ // ...and a node doesn't retry early when asked to wait longer than its maxDelayMs.
+ await workflow({ url: 'https://fixture.example/retry-after-long' }, [], { maxAttempts: 3, delayMs: 50, maxDelayMs: 5000 })
+ run = await finish(await start())
+ assert.equal(run.status, 'failed')
+ assert.equal(run.nodes.find(n => n.id === 'http').attempts, 1)
  for(const [url,error] of [['https://private-dns.example/items','egress_denied'],['https://mixed-dns.example/items','egress_denied'],['https://private.internal/items','egress_denied'],['https://fixture.example/redirect','external'],['https://fixture.example/oversize','budget_exceeded'],['https://fixture.example/invalid','invalid_response']]){await workflow({url});run=await finish(await start());assert.equal(run.status,'failed');assert.equal(run.nodes.find(n=>n.id==='http').error,error)}
  await workflow({url:'https://unapproved.example/items'});run=await finish(await start());assert.equal(run.status,'succeeded')
  await workflow({url:'https://fixture.example/auth',authentication:'basic',username:'api-user',passwordSecret:'api_password',headers:{'X-Tenant':'team-a','X-Api-Key':{$secret:'api_key'}}});run=await finish(await start());assert.equal(run.status,'succeeded',JSON.stringify(run));let authOutput=run.nodes.find(n=>n.id==='http').output.body;assert.equal(authOutput.authenticated,true);assert.equal(authOutput.authorization,'[REDACTED]');assert.equal(authOutput.apiKey,'[REDACTED]');assert.equal(authOutput.password,'[REDACTED]');const visible=JSON.stringify({run,workspace:await api('workspace')});for(const secret of ['super-private-password','private-api-key',Buffer.from('api-user:super-private-password').toString('base64')])assert.equal(visible.includes(secret),false)
@@ -76,7 +88,7 @@ export async function checkHttp(origin){
  await workflow({url:'https://fixture.example/slow',timeoutMs:100});run=await finish(await start());assert.equal(run.status,'failed');assert.equal(run.nodes.find(n=>n.id==='http').error,'timeout')
  await workflow({url:'https://fixture.example/slow'});run=await start();await sleep(300);await api(`runs/${run.id}/cancel`,'POST');await sleep(1700);run=await api('runs/'+run.id);assert.equal(run.status,'cancelled')
  await workflow({url:'https://unapproved.example/never-called',simulationResponse:{status:200,body:{simulated:true}}});run=await start('simulation');assert.equal(run.status,'succeeded');assert.deepEqual(run.nodes.find(n=>n.id==='http').output.body,{simulated:true})
- console.log('HTTP checks passed: custom authentication validation and dispatch, workspace vault lifecycle and origin checks, installation secrets bound to their origins, response redaction, retries, redirects, response bounds, cancellation and offline simulation.')
+ console.log('HTTP checks passed: custom authentication validation and dispatch, workspace vault lifecycle and origin checks, installation secrets bound to their origins, response redaction, retries (with Retry-After), redirects, response bounds, cancellation and offline simulation.')
 }
 
 export async function checkRestrictedHttp(origin){

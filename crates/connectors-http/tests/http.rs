@@ -229,3 +229,56 @@ fn installation_secrets_bind_to_origins_or_require_an_egress_allow_list() {
     }
     assert!(installation_secrets("").unwrap().is_empty());
 }
+
+#[test]
+fn retry_after_reads_seconds_and_http_dates() {
+    use connectors_http::retry_after_ms;
+    assert_eq!(retry_after_ms("120", 0), Some(120_000));
+    assert_eq!(retry_after_ms(" 0 ", 0), Some(0));
+    // 1994-11-06T08:49:37Z is 784111777 s after the epoch.
+    let at = 784_111_777_000;
+    assert_eq!(
+        retry_after_ms("Sun, 06 Nov 1994 08:49:37 GMT", at - 3_000),
+        Some(3_000)
+    );
+    assert_eq!(
+        retry_after_ms("Sun, 06 Nov 1994 08:49:37 GMT", at + 1),
+        Some(0)
+    );
+    assert_eq!(
+        retry_after_ms("Thu, 29 Feb 2024 00:00:00 GMT", 0),
+        Some(1_709_164_800_000)
+    );
+    for invalid in [
+        "",
+        "-1",
+        "1.5",
+        "soon",
+        "Sunday, 06-Nov-94 08:49:37 GMT",
+        "Sun Nov  6 08:49:37 1994",
+        "Sun, 06 Nov 1994 25:00:00 GMT",
+        "12345678901",
+    ] {
+        assert_eq!(retry_after_ms(invalid, 0), None, "{invalid}");
+    }
+}
+#[test]
+fn retry_after_only_annotates_retryable_failures() {
+    use connector_sdk::{Failure, FailureCode, Outcome};
+    use connectors_http::with_retry_after;
+    let failed = |retryable| Outcome::Failed {
+        failure: Failure::new(FailureCode::External, retryable),
+    };
+    let Outcome::Failed { failure } = with_retry_after(failed(true), Some("2"), 0) else {
+        panic!()
+    };
+    assert_eq!(failure.retry_after_ms, Some(2_000));
+    let Outcome::Failed { failure } = with_retry_after(failed(false), Some("2"), 0) else {
+        panic!()
+    };
+    assert_eq!(failure.retry_after_ms, None);
+    assert_eq!(
+        with_retry_after(Outcome::success(serde_json::json!(1)), Some("2"), 0),
+        Outcome::success(serde_json::json!(1))
+    );
+}

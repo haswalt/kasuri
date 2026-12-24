@@ -111,6 +111,11 @@ pub struct RetryPolicy {
     pub delay_ms: u64,
     #[serde(default = "max_delay")]
     pub max_delay_ms: u64,
+    /// Spread each delay over 50–100% of the backoff, so runs that failed
+    /// together don't all retry at once. Derived from the run, node and attempt,
+    /// so it is the same every time it is computed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub jitter: bool,
 }
 impl Default for RetryPolicy {
     fn default() -> Self {
@@ -118,6 +123,7 @@ impl Default for RetryPolicy {
             max_attempts: one(),
             delay_ms: delay(),
             max_delay_ms: max_delay(),
+            jitter: false,
         }
     }
 }
@@ -129,6 +135,22 @@ impl RetryPolicy {
                     .unwrap_or(u64::MAX),
             )
             .min(self.max_delay_ms)
+    }
+    /// The delay before retrying after `failed_attempt`: the backoff, or with
+    /// `jitter` a point in its upper half chosen by `key` (stable per run, node
+    /// and attempt).
+    pub fn retry_delay_ms(&self, failed_attempt: u32, key: &str) -> u64 {
+        let backoff = self.backoff_ms(failed_attempt);
+        if !self.jitter || backoff < 2 {
+            return backoff;
+        }
+        // FNV-1a: stable across builds, unlike the standard library's hasher.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in key.bytes().chain(failed_attempt.to_le_bytes()) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        let floor = backoff / 2;
+        floor + hash % (backoff - floor + 1)
     }
 }
 

@@ -51,6 +51,10 @@ pub struct Failure {
     pub retryable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<FailureDetail>,
+    /// How long the upstream asked to be left alone before another attempt
+    /// (for example an HTTP `Retry-After`). Only meaningful when `retryable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 impl Failure {
     pub fn permanent(code: FailureCode) -> Self {
@@ -61,7 +65,12 @@ impl Failure {
             code,
             retryable,
             detail: None,
+            retry_after_ms: None,
         }
+    }
+    pub fn with_retry_after(mut self, delay_ms: u64) -> Self {
+        self.retry_after_ms = Some(delay_ms);
+        self
     }
     pub fn with_detail(mut self, path: impl Into<String>, message: &'static str) -> Self {
         self.detail = Some(FailureDetail {
