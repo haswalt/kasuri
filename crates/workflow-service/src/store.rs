@@ -788,6 +788,10 @@ impl Tracked {
     /// what was written.
     pub fn commit(&mut self, store: &mut impl Store) -> Result<ChangeSet, StoreError> {
         let changes = self.changes()?;
+        // Restored engine states serve one request; don't keep them resident.
+        for run in &self.workspace.runs {
+            run.forget_restored();
+        }
         if changes.is_empty() {
             return Ok(changes);
         }

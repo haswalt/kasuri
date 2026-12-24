@@ -177,6 +177,26 @@ pub struct Run {
     observed_at_ms: u64,
     dispatches: u32,
     failure: Option<FailureCode>,
+    /// The serialized length of everything above, once known (not part of the
+    /// state).
+    #[serde(skip)]
+    size: SizeCache,
+}
+
+/// A run's serialized length. Each step adjusts it by what changed, so the
+/// checkpoint budget doesn't re-serialize the whole run (input and every node
+/// output) after every step. Equal whether or not it is known.
+#[derive(Clone, Default)]
+struct SizeCache(std::cell::Cell<Option<usize>>);
+impl PartialEq for SizeCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl std::fmt::Debug for SizeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SizeCache")
+    }
 }
 
 impl Run {
@@ -281,6 +301,7 @@ impl Run {
             observed_at_ms: now_ms,
             dispatches: 0,
             failure: None,
+            size: SizeCache::default(),
         };
         run.check_size()?;
         Ok(run)
@@ -317,10 +338,45 @@ impl Run {
     }
     /// Enforce the 2 MiB budget on the full state without encoding a checkpoint.
     fn check_size(&self) -> Result<(), EngineError> {
-        if serialized_len(self) > MAX_CHECKPOINT_BYTES {
+        if self.size() > MAX_CHECKPOINT_BYTES {
             return Err(error("Checkpoint exceeds 2 MiB; reduce output sizes"));
         }
         Ok(())
+    }
+    /// The serialized length of the run, counted once and then kept current.
+    fn size(&self) -> usize {
+        if let Some(size) = self.size.0.get() {
+            return size;
+        }
+        let size = serialized_len(self);
+        self.size.0.set(Some(size));
+        size
+    }
+    /// Enforce the budget on `candidate`, a step's result from `self`, counting
+    /// only what the step changed: node states and the small scalar fields. The
+    /// workflow, input, limits and node set never change after `new`.
+    fn check_step(&self, candidate: &Run) -> Result<(), EngineError> {
+        if candidate.nodes.len() != self.nodes.len() {
+            candidate.size.0.set(None);
+            return candidate.check_size();
+        }
+        let scalars = |run: &Run| {
+            serialized_len(&(run.status, run.observed_at_ms, run.dispatches, &run.failure))
+        };
+        let mut size = self.size() as isize + scalars(candidate) as isize - scalars(self) as isize;
+        for ((id, before), (candidate_id, after)) in self.nodes.iter().zip(&candidate.nodes) {
+            if id != candidate_id {
+                candidate.size.0.set(None);
+                return candidate.check_size();
+            }
+            if before != after {
+                size += serialized_len(after) as isize - serialized_len(before) as isize;
+            }
+        }
+        let size = size as usize;
+        debug_assert_eq!(size, serialized_len(candidate), "incremental run size");
+        candidate.size.0.set(Some(size));
+        candidate.check_size()
     }
 
     /// Restore only host-owned checkpoints, never arbitrary user-provided run state.
@@ -330,10 +386,16 @@ impl Run {
         }
         let run: Self = if compact::is_compact_text(text) {
             let state = compact::decode(text, MAX_CHECKPOINT_BYTES).map_err(|e| error(&e))?;
-            if encoded_len(&state) > MAX_CHECKPOINT_BYTES {
+            let size = encoded_len(&state);
+            if size > MAX_CHECKPOINT_BYTES {
                 return Err(error("Checkpoint exceeds size limit"));
             }
-            serde_json::from_value(state).map_err(|_| error("Invalid checkpoint JSON"))?
+            let run: Self =
+                serde_json::from_value(state).map_err(|_| error("Invalid checkpoint JSON"))?;
+            // The expanded state is the run's own serialization.
+            debug_assert_eq!(size, serialized_len(&run), "restored run size");
+            run.size.0.set(Some(size));
+            run
         } else {
             serde_json::from_str(text).map_err(|_| error("Invalid checkpoint JSON"))?
         };
@@ -433,6 +495,7 @@ impl Run {
             return Err(error("Only a running run can pause"));
         }
         self.status = RunStatus::Paused;
+        self.size.0.set(None);
         Ok(())
     }
     pub fn resume(&mut self) -> Result<(), EngineError> {
@@ -440,6 +503,7 @@ impl Run {
             return Err(error("Only a paused run can resume"));
         }
         self.status = RunStatus::Running;
+        self.size.0.set(None);
         Ok(())
     }
     pub fn cancel(&mut self) -> Result<(), EngineError> {
@@ -447,6 +511,7 @@ impl Run {
             return Err(error("Run is already terminal"));
         }
         self.status = RunStatus::Cancelled;
+        self.size.0.set(None);
         Ok(())
     }
     fn observe(&mut self, now_ms: u64) -> Result<(), EngineError> {
@@ -498,7 +563,7 @@ impl Run {
         // Apply each state transition atomically, including checkpoint budget enforcement.
         let mut candidate = self.clone();
         let dispatch = candidate.advance(now_ms, false)?;
-        candidate.check_size()?;
+        self.check_step(&candidate)?;
         *self = candidate;
         Ok(dispatch)
     }
@@ -506,7 +571,7 @@ impl Run {
     pub fn next_parallel(&mut self, now_ms: u64) -> Result<Dispatch, EngineError> {
         let mut candidate = self.clone();
         let dispatch = candidate.advance(now_ms, true)?;
-        candidate.check_size()?;
+        self.check_step(&candidate)?;
         *self = candidate;
         Ok(dispatch)
     }
@@ -729,7 +794,7 @@ impl Run {
     ) -> Result<(), EngineError> {
         let mut candidate = self.clone();
         candidate.apply(task_id, outcome, now_ms)?;
-        candidate.check_size()?;
+        self.check_step(&candidate)?;
         *self = candidate;
         Ok(())
     }
