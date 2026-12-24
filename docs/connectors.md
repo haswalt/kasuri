@@ -93,7 +93,7 @@ The HTTP host resolves these references after persisting dispatch. It only sends
 
 ### Installation-managed HTTP aliases
 
-Existing `HTTP_SECRETS` aliases continue to work. Use `{"$secret":"service_bearer"}` as a custom header value, or `"passwordSecret":"service_password"` for Basic authentication. The header alias contains the complete value, including the scheme when needed. Installation aliases still require the deployment’s `BASIC_AUTH` gate. Store the JSON as a Worker secret, or in ignored `.dev.vars` for local development. Workspace expressions never fall back to those installation aliases.
+Existing `HTTP_SECRETS` aliases continue to work. Use `{"$secret":"service_bearer"}` as a custom header value, or `"passwordSecret":"service_password"` for Basic authentication. The header alias contains the complete value, including the scheme when needed. Installation aliases still require the deployment’s `BASIC_AUTH` gate, and each alias is sent only to the origins it is bound to: write it as `{"value":"Bearer …","origins":["https://api.example.com"]}`. A plain string alias is not bound, so outbound HTTP sends it only when `HTTP_ALLOWED_HOSTS` restricts all egress; otherwise the step fails with `egress_denied`. Plain strings still sign inbound webhooks. Store the JSON as a Worker secret, or in ignored `.dev.vars` for local development. Workspace expressions never fall back to those installation aliases.
 
 ### Optional destination restrictions
 

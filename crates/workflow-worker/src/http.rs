@@ -93,7 +93,9 @@ async fn prepare(
     let needs_installation_secrets = references
         .clone()
         .any(|reference| connectors_http::managed_secret(reference).is_none());
-    let mut secrets = if needs_installation_secrets {
+    let origin = url.origin().ascii_serialization();
+    let mut secrets = std::collections::BTreeMap::new();
+    if needs_installation_secrets {
         // Workspaces are otherwise anonymous browser capabilities. Never expose installation
         // credentials to arbitrary public workflow authors merely because they know an alias.
         let authentication = env
@@ -109,14 +111,34 @@ async fn prepare(
             .map(|v| v.to_string())
             .or_else(|_| env.var("HTTP_SECRETS").map(|v| v.to_string()))
             .unwrap_or_default();
-        match serde_json::from_str(&raw) {
-            Ok(v) => v,
-            Err(_) => return Ok(failure(FailureCode::MissingInput, false)),
+        let Ok(installation) = connectors_http::installation_secrets(&raw) else {
+            return Ok(failure(FailureCode::MissingInput, false));
+        };
+        let allowed_hosts = env
+            .var("HTTP_ALLOWED_HOSTS")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        for reference in references.clone() {
+            if connectors_http::managed_secret(reference).is_some() {
+                continue;
+            }
+            let Some(secret) = installation.get(reference) else {
+                continue;
+            };
+            // An installation credential goes only where the operator bound it,
+            // never to whatever host a workflow names.
+            if !secret.sendable_to(&origin, &allowed_hosts) {
+                return Ok(Outcome::Failed {
+                    failure: connector_sdk::Failure::permanent(FailureCode::EgressDenied)
+                        .with_detail(
+                            "",
+                            "This installation secret isn't bound to this destination. Add its origin to the alias's \"origins\" in HTTP_SECRETS, or use a workspace secret.",
+                        ),
+                });
+            }
+            secrets.insert(reference.clone(), secret.value.clone());
         }
-    } else {
-        std::collections::BTreeMap::new()
-    };
-    let origin = url.origin().ascii_serialization();
+    }
     for reference in references {
         if let Some((prefix, alias)) = connectors_http::managed_secret(reference) {
             let value = match crate::secrets::resolve(env, workspace, &origin, alias).await {

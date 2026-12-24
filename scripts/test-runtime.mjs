@@ -104,10 +104,13 @@ function start(policy = {}) {
         // Run the whole suite with run objects (RUN_EXECUTION=objects) or queues.
         RUN_EXECUTION: process.env.RUN_EXECUTION ?? '',
         WORKSPACE_SECRETS_KEY: Buffer.alloc(32, 9).toString('base64url'),
+        // Outbound credentials are bound to the fixture's origin; the webhook
+        // signing key stays a plain string, which outbound HTTP refuses while
+        // egress is unrestricted.
         HTTP_SECRETS: JSON.stringify({
-          api_password: 'super-private-password',
-          api_key: 'private-api-key',
-          bearer: 'Bearer private-bearer',
+          api_password: { value: 'super-private-password', origins: ['https://fixture.example'] },
+          api_key: { value: 'private-api-key', origins: ['https://fixture.example'] },
+          bearer: { value: 'Bearer private-bearer', origins: ['https://fixture.example'] },
           incoming_key: 'incoming-test-key'
         }),
         TEST_ACCESS_JWKS: "",

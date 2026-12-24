@@ -299,6 +299,79 @@ pub fn valid_secret_name(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
+/// An entry of the installation's `HTTP_SECRETS` map: a plain string, or
+/// `{"value": "...", "origins": ["https://api.example.com"]}` to bind it to the
+/// destinations it may be sent to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallationSecret {
+    pub value: String,
+    /// The HTTPS origins this secret may be sent to; `None` for a plain string.
+    pub origins: Option<Vec<String>>,
+}
+impl InstallationSecret {
+    /// Whether outbound HTTP may send this secret to `origin`. A bound secret goes
+    /// only to its origins. A plain string is not bound to anything, so it is sent
+    /// only when the operator restricts all egress with `HTTP_ALLOWED_HOSTS`;
+    /// otherwise anyone who can run a workflow could send it to their own server.
+    pub fn sendable_to(&self, origin: &str, allowed_hosts: &str) -> bool {
+        match &self.origins {
+            Some(origins) => origins.iter().any(|allowed| allowed == origin),
+            None => !allowed_hosts.trim().is_empty(),
+        }
+    }
+}
+/// Parse the installation's `HTTP_SECRETS` JSON. Invalid JSON, a value that isn't
+/// a string or `{value, origins}`, or an origin that isn't a bare HTTPS origin is
+/// an error, so a typo never silently disables binding.
+pub fn installation_secrets(raw: &str) -> Result<BTreeMap<String, InstallationSecret>, String> {
+    if raw.trim().is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let map: serde_json::Map<String, Value> =
+        serde_json::from_str(raw).map_err(|_| "HTTP_SECRETS must be a JSON object".to_owned())?;
+    map.into_iter()
+        .map(|(alias, entry)| {
+            let secret = match entry {
+                Value::String(value) => InstallationSecret {
+                    value,
+                    origins: None,
+                },
+                Value::Object(object) => {
+                    let value = object
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("HTTP_SECRETS.{alias} needs a string \"value\""))?;
+                    let origins = object
+                        .get("origins")
+                        .and_then(Value::as_array)
+                        .filter(|origins| !origins.is_empty())
+                        .ok_or_else(|| format!("HTTP_SECRETS.{alias} needs a non-empty \"origins\" list"))?
+                        .iter()
+                        .map(|origin| {
+                            origin
+                                .as_str()
+                                .and_then(|text| {
+                                    let url = Url::parse(text).ok()?;
+                                    (url.scheme() == "https"
+                                        && url.origin().ascii_serialization() == text)
+                                        .then(|| text.to_owned())
+                                })
+                                .ok_or_else(|| {
+                                    format!("HTTP_SECRETS.{alias} origins must be HTTPS origins such as https://api.example.com")
+                                })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    InstallationSecret {
+                        value: value.to_owned(),
+                        origins: Some(origins),
+                    }
+                }
+                _ => return Err(format!("HTTP_SECRETS.{alias} must be a string or {{value, origins}}")),
+            };
+            Ok((alias, secret))
+        })
+        .collect()
+}
 /// A credential-field expression. It is resolved by the HTTP host only.
 pub fn managed_secret(reference: &str) -> Option<(&str, &str)> {
     let (prefix, expression) = if reference.starts_with("{{") {

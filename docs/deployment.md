@@ -96,7 +96,7 @@ Local runtime checks exercise the actual Rust Wasm Worker in workerd, including 
 
 ## HTTP egress
 
-HTTP Request allows public HTTPS by default. Optionally restrict it with `HTTP_ALLOWED_HOSTS`; empty means unrestricted public destinations. Basic passwords and sensitive custom headers use named aliases in the `HTTP_SECRETS` Worker secret. See [connector configuration, simulation and recovery semantics](connectors.md).
+HTTP Request allows public HTTPS by default. Optionally restrict it with `HTTP_ALLOWED_HOSTS`; empty means unrestricted public destinations. Basic passwords and sensitive custom headers use named aliases in the `HTTP_SECRETS` Worker secret. Bind each outbound alias to its destinations with `{"value":"…","origins":["https://api.example.com"]}`; a plain string alias is sent only when `HTTP_ALLOWED_HOSTS` is set. See [connector configuration, simulation and recovery semantics](connectors.md).
 
 ## Webhook triggers
 
