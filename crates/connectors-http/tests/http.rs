@@ -22,7 +22,10 @@ fn constructs_queries_and_body_from_input_without_interpolation() {
     );
     let spec = validate(&task).unwrap();
     assert!(spec.url.contains("q=a+%26+b"));
-    assert_eq!(spec.body.unwrap(), r#"{"record":{"name":"Ada"}}"#);
+    assert_eq!(
+        spec.body.unwrap(),
+        connectors_http::Body::Text(r#"{"record":{"name":"Ada"}}"#.into())
+    );
 }
 #[test]
 fn public_https_is_default_and_private_destinations_need_explicit_opt_in() {
@@ -281,4 +284,158 @@ fn retry_after_only_annotates_retryable_failures() {
         with_retry_after(Outcome::success(serde_json::json!(1)), Some("2"), 0),
         Outcome::success(serde_json::json!(1))
     );
+}
+
+fn pdf(name: &str) -> Value {
+    json!({"id":"a".repeat(64),"name":name,"contentType":"application/pdf","size":1200})
+}
+fn with_input(config: Value, input: Value) -> Task {
+    let mut t = task(config);
+    t.input = input;
+    t
+}
+#[test]
+fn text_and_form_bodies_are_sent_as_written() {
+    let text = validate(&task(json!({"url":"https://api.example.com/notes","method":"POST","bodyType":"text","body":"plain words, not JSON"}))).unwrap();
+    assert_eq!(text.body, Some(Body::Text("plain words, not JSON".into())));
+    assert_eq!(text.headers["content-type"], "text/plain; charset=utf-8");
+    let from_input = validate(&task(json!({"url":"https://api.example.com/notes","method":"POST","bodyType":"text","body":{"$input":"/term"}}))).unwrap();
+    assert_eq!(from_input.body, Some(Body::Text("a & b".into())));
+    let form = validate(&task(json!({"url":"https://api.example.com/token","method":"POST","bodyType":"form","body":{"grant_type":"client_credentials","scope":["a","b c"],"q":{"$input":"/term"},"n":2}}))).unwrap();
+    assert_eq!(
+        form.body,
+        Some(Body::Text(
+            "grant_type=client_credentials&n=2&q=a+%26+b&scope=a&scope=b+c".into()
+        ))
+    );
+    assert_eq!(
+        form.headers["content-type"],
+        "application/x-www-form-urlencoded"
+    );
+    for (body_type, body) in [
+        ("text", json!({"$input":"/payload"})),
+        ("form", json!({"nested":{"x":1}})),
+        ("form", json!("a=b")),
+        ("xml", json!("x")),
+    ] {
+        let result = validate(&task(
+            json!({"url":"https://api.example.com","method":"POST","bodyType":body_type,"body":body}),
+        ));
+        assert_eq!(
+            result.err(),
+            Some(FailureCode::InvalidConfig),
+            "{body_type} {body}"
+        );
+    }
+}
+#[test]
+fn file_and_multipart_bodies_carry_validated_references() {
+    let input = json!({"attachments":[pdf("invoice.pdf"), pdf("receipt.pdf")],"ref":"INV-1"});
+    let file = validate(&with_input(json!({"url":"https://api.example.com/upload","method":"PUT","bodyType":"file","body":{"$input":"/attachments/0"}}), input.clone())).unwrap();
+    assert_eq!(file.headers["content-type"], "application/pdf");
+    assert_eq!(file.body.as_ref().unwrap().files().len(), 1);
+    let multipart = validate(&with_input(json!({"url":"https://api.example.com/upload","method":"POST","headers":{"Content-Type":"application/json"},"bodyType":"multipart","body":{"reference":{"$input":"/ref"},"documents":{"$input":"/attachments"}}}), input.clone())).unwrap();
+    // The host sets the multipart type with its boundary.
+    assert!(!multipart.headers.contains_key("content-type"));
+    let Some(Body::Multipart(parts)) = &multipart.body else {
+        panic!()
+    };
+    assert_eq!(parts.len(), 3);
+    assert_eq!(
+        multipart
+            .body
+            .as_ref()
+            .unwrap()
+            .files()
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        ["invoice.pdf", "receipt.pdf"]
+    );
+    // Something that isn't a valid reference is refused, not sent as text.
+    let mut forged = pdf("x.pdf");
+    forged["id"] = json!("../../etc");
+    let refused = validate(&with_input(
+        json!({"url":"https://api.example.com/upload","method":"PUT","bodyType":"file","body":{"$input":"/f"}}),
+        json!({"f":forged}),
+    ));
+    assert_eq!(refused.err(), Some(FailureCode::InvalidConfig));
+    let too_many =
+        json!({"files":[pdf("1.pdf"),pdf("2.pdf"),pdf("3.pdf"),pdf("4.pdf"),pdf("5.pdf")]});
+    let refused = validate(&with_input(
+        json!({"url":"https://api.example.com/upload","method":"POST","bodyType":"multipart","body":{"f":{"$input":"/files"}}}),
+        too_many,
+    ));
+    assert_eq!(refused.err(), Some(FailureCode::BudgetExceeded));
+    // Reads never send bodies.
+    let read = validate(&with_input(
+        json!({"url":"https://api.example.com/upload","bodyType":"file","body":{"$input":"/attachments/0"}}),
+        input,
+    ));
+    assert_eq!(read.err(), Some(FailureCode::InvalidConfig));
+}
+#[test]
+fn multipart_encoding_escapes_names_and_keeps_a_stable_unique_boundary() {
+    let parts = vec![
+        Part::Text {
+            name: "note \"x\"\r\n".into(),
+            value: "hello".into(),
+        },
+        Part::File {
+            name: "doc".into(),
+            file: serde_json::from_value(pdf("a\"b.pdf")).unwrap(),
+        },
+    ];
+    let file = b"%PDF-1.7 bytes".to_vec();
+    let boundary = boundary("task-key", &[&file]);
+    assert_eq!(
+        boundary,
+        connectors_http::boundary("task-key", &[&file]),
+        "retries send identical bytes"
+    );
+    let body = String::from_utf8(encode_multipart(&parts, &[file.clone()], &boundary)).unwrap();
+    assert_eq!(
+        body,
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"note %22x%22%0D%0A\"\r\n\r\nhello\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"a%22b.pdf\"\r\nContent-Type: application/pdf\r\n\r\n%PDF-1.7 bytes\r\n--{boundary}--\r\n"
+        )
+    );
+    // A file that happens to contain the boundary gets a different one.
+    let clash = format!("%PDF {boundary} end").into_bytes();
+    let other = connectors_http::boundary("task-key", &[&clash]);
+    assert_ne!(other, boundary);
+    assert!(!String::from_utf8_lossy(&clash).contains(&other));
+}
+#[test]
+fn downloads_are_named_from_the_response_or_url() {
+    assert_eq!(
+        download_name(
+            Some("attachment; filename=\"report.pdf\""),
+            "https://x.example/a"
+        ),
+        "report.pdf"
+    );
+    assert_eq!(
+        download_name(None, "https://x.example/files/My%20Scan.png?sig=1"),
+        "My Scan.png"
+    );
+    assert_eq!(
+        download_name(
+            Some("attachment; filename=\"../../etc/passwd\""),
+            "https://x.example/"
+        ),
+        "....etcpasswd"
+    );
+    assert_eq!(download_name(None, "https://x.example/"), "download");
+}
+#[test]
+fn file_responses_simulate_from_a_fixture_reference() {
+    let config = json!({"url":"https://api.example.com/report.pdf","responseType":"file","simulationResponse":{"status":200,"body":pdf("report.pdf")}});
+    let Outcome::Complete { output, .. } = simulate(&task(config)) else {
+        panic!()
+    };
+    assert_eq!(output["body"]["name"], "report.pdf");
+    assert_eq!(output["contentType"], "application/pdf");
+    let bad = json!({"url":"https://api.example.com/report.pdf","responseType":"file","simulationResponse":{"status":200,"body":{"text":"not a file"}}});
+    assert!(matches!(simulate(&task(bad)), Outcome::Failed { .. }));
 }

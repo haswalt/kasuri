@@ -9,6 +9,38 @@ use std::{
 use url::{Host, Url};
 pub const MAX_RESPONSE_BYTES: usize = 32_768;
 pub const MAX_REQUEST_BYTES: usize = 32_768;
+/// Fields in one multipart body.
+pub const MAX_MULTIPART_PARTS: usize = 32;
+pub use workflow_files::FileReference;
+/// What a request sends. Text bodies (JSON, text and form) are ready to send;
+/// file bytes are loaded by the host from the workspace's private storage.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Body {
+    Text(String),
+    File(FileReference),
+    Multipart(Vec<Part>),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Part {
+    Text { name: String, value: String },
+    File { name: String, file: FileReference },
+}
+impl Body {
+    /// Files the host must load, in the order [`encode_multipart`] takes them.
+    pub fn files(&self) -> Vec<&FileReference> {
+        match self {
+            Body::Text(_) => vec![],
+            Body::File(file) => vec![file],
+            Body::Multipart(parts) => parts
+                .iter()
+                .filter_map(|part| match part {
+                    Part::File { file, .. } => Some(file),
+                    Part::Text { .. } => None,
+                })
+                .collect(),
+        }
+    }
+}
 #[derive(Clone)]
 pub struct RequestSpec {
     pub url: String,
@@ -16,7 +48,7 @@ pub struct RequestSpec {
     pub headers: BTreeMap<String, String>,
     pub secret_headers: BTreeMap<String, String>,
     pub basic: Option<(String, String)>,
-    pub body: Option<String>,
+    pub body: Option<Body>,
     pub response_type: String,
 }
 pub fn failure(code: FailureCode, retryable: bool) -> Outcome {
@@ -175,21 +207,30 @@ pub fn validate(task: &Task) -> Result<RequestSpec, FailureCode> {
         }
         _ => return Err(FailureCode::InvalidConfig),
     };
+    let body_type = config
+        .get("bodyType")
+        .and_then(Value::as_str)
+        .unwrap_or("json");
+    if !matches!(body_type, "json" | "text" | "form" | "file" | "multipart") {
+        return Err(FailureCode::InvalidConfig);
+    }
     let body = if let Some(value) = config.get("body").filter(|v| v.as_str() != Some("")) {
         if is_read(task) {
             return Err(FailureCode::InvalidConfig);
         }
-        let value = parse(value)
-            .and_then(|v| resolve(&v, &task.input))
-            .ok_or(FailureCode::InvalidConfig)?;
-        let body = value.to_string();
-        if body.len() > MAX_REQUEST_BYTES {
-            return Err(FailureCode::BudgetExceeded);
-        }
+        let (body, content_type) = request_body(body_type, value, &task.input)?;
         if !secret_headers.contains_key("content-type") {
-            headers
-                .entry("content-type".into())
-                .or_insert_with(|| "application/json".into());
+            match &body {
+                // The host sets the boundary; a configured type would break it.
+                Body::Multipart(_) => {
+                    headers.remove("content-type");
+                }
+                _ => {
+                    headers.entry("content-type".into()).or_insert(content_type);
+                }
+            }
+        } else if matches!(body, Body::Multipart(_)) {
+            return Err(FailureCode::InvalidConfig);
         }
         Some(body)
     } else {
@@ -199,7 +240,7 @@ pub fn validate(task: &Task) -> Result<RequestSpec, FailureCode> {
         .get("responseType")
         .and_then(Value::as_str)
         .unwrap_or("json");
-    if !matches!(response_type, "json" | "text") {
+    if !matches!(response_type, "json" | "text" | "file") {
         return Err(FailureCode::InvalidConfig);
     }
     if url.as_str().len() > 8192 {
@@ -214,6 +255,232 @@ pub fn validate(task: &Task) -> Result<RequestSpec, FailureCode> {
         body,
         response_type: response_type.into(),
     })
+}
+/// Build a request body of `body_type` from the configured value, with the
+/// content type it implies.
+fn request_body(
+    body_type: &str,
+    value: &Value,
+    input: &Value,
+) -> Result<(Body, String), FailureCode> {
+    let text_limit = |text: String| {
+        if text.len() > MAX_REQUEST_BYTES {
+            Err(FailureCode::BudgetExceeded)
+        } else {
+            Ok(text)
+        }
+    };
+    // Text bodies may be typed directly into the editor, so a string that
+    // isn't JSON is the text itself.
+    let resolved = match (body_type, value) {
+        ("text", Value::String(raw)) if serde_json::from_str::<Value>(raw).is_err() => {
+            Value::String(raw.clone())
+        }
+        _ => parse(value)
+            .and_then(|v| resolve(&v, input))
+            .ok_or(FailureCode::InvalidConfig)?,
+    };
+    match body_type {
+        "json" => Ok((
+            Body::Text(text_limit(resolved.to_string())?),
+            "application/json".into(),
+        )),
+        "text" => {
+            let text = resolved.as_str().ok_or(FailureCode::InvalidConfig)?;
+            Ok((
+                Body::Text(text_limit(text.to_owned())?),
+                "text/plain; charset=utf-8".into(),
+            ))
+        }
+        "form" => {
+            let fields = resolved.as_object().ok_or(FailureCode::InvalidConfig)?;
+            let mut form = url::form_urlencoded::Serializer::new(String::new());
+            for (name, value) in fields {
+                for item in scalar_items(value)? {
+                    form.append_pair(name, &item);
+                }
+            }
+            Ok((
+                Body::Text(text_limit(form.finish())?),
+                "application/x-www-form-urlencoded".into(),
+            ))
+        }
+        "file" => {
+            let file = file_reference(&resolved).ok_or(FailureCode::InvalidConfig)?;
+            let content_type = file.content_type.clone();
+            Ok((Body::File(file), content_type))
+        }
+        _ => {
+            let fields = resolved.as_object().ok_or(FailureCode::InvalidConfig)?;
+            let mut parts = Vec::new();
+            let (mut text_bytes, mut file_bytes, mut files) = (0usize, 0u64, 0usize);
+            for (name, value) in fields {
+                let items: Vec<&Value> = match value {
+                    Value::Array(items) => items.iter().collect(),
+                    other => vec![other],
+                };
+                for item in items {
+                    if let Some(file) = file_reference(item) {
+                        files += 1;
+                        file_bytes += file.size;
+                        parts.push(Part::File {
+                            name: name.clone(),
+                            file,
+                        });
+                    } else {
+                        let value = scalar(item).ok_or(FailureCode::InvalidConfig)?;
+                        text_bytes += name.len() + value.len();
+                        parts.push(Part::Text {
+                            name: name.clone(),
+                            value,
+                        });
+                    }
+                }
+            }
+            if parts.is_empty() || parts.len() > MAX_MULTIPART_PARTS {
+                return Err(FailureCode::InvalidConfig);
+            }
+            if text_bytes > MAX_REQUEST_BYTES
+                || files > workflow_files::MAX_MEDIA_ITEMS
+                || file_bytes > workflow_files::MAX_MEDIA_BYTES
+            {
+                return Err(FailureCode::BudgetExceeded);
+            }
+            Ok((Body::Multipart(parts), "multipart/form-data".into()))
+        }
+    }
+}
+fn scalar(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+fn scalar_items(value: &Value) -> Result<Vec<String>, FailureCode> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .map(|item| scalar(item).ok_or(FailureCode::InvalidConfig))
+            .collect(),
+        other => Ok(vec![scalar(other).ok_or(FailureCode::InvalidConfig)?]),
+    }
+}
+fn file_reference(value: &Value) -> Option<FileReference> {
+    serde_json::from_value::<FileReference>(value.clone())
+        .ok()
+        .filter(FileReference::valid)
+}
+/// A multipart boundary derived from the task's idempotency key, so retries
+/// send identical bytes, and absent from every part.
+pub fn boundary(idempotency_key: &str, parts: &[&[u8]]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut boundary = String::new();
+    for round in 0u8.. {
+        for byte in idempotency_key.bytes().chain([round]) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        boundary = format!("kasuri-{hash:016x}{:016x}", hash.rotate_left(29));
+        if !parts.iter().any(|part| {
+            part.windows(boundary.len())
+                .any(|window| window == boundary.as_bytes())
+        }) {
+            break;
+        }
+    }
+    boundary
+}
+/// Quote a multipart field or file name as browsers do: escape `"`, CR and LF.
+fn quoted(name: &str) -> String {
+    name.replace('"', "%22")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+/// A `multipart/form-data` body. `files` holds the bytes of each file part, in
+/// order.
+pub fn encode_multipart(parts: &[Part], files: &[Vec<u8>], boundary: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    let mut files = files.iter();
+    for part in parts {
+        body.extend(format!("--{boundary}\r\n").as_bytes());
+        match part {
+            Part::Text { name, value } => {
+                body.extend(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{}\"\r\n\r\n",
+                        quoted(name)
+                    )
+                    .as_bytes(),
+                );
+                body.extend(value.as_bytes());
+            }
+            Part::File { name, file } => {
+                body.extend(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+                        quoted(name),
+                        quoted(&file.name),
+                        file.content_type
+                    )
+                    .as_bytes(),
+                );
+                body.extend(files.next().map(Vec::as_slice).unwrap_or_default());
+            }
+        }
+        body.extend(b"\r\n");
+    }
+    body.extend(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+/// The output of a successful response saved as a file.
+pub fn file_response(status: u16, content_type: Option<&str>, file: &FileReference) -> Outcome {
+    Outcome::success(
+        json!({"status":status,"contentType":content_type.map(|s|s.chars().take(256).collect::<String>()),"body":file}),
+    )
+}
+/// A name for a downloaded file: the `Content-Disposition` filename, else the
+/// URL's last path segment, else `download`.
+pub fn download_name(disposition: Option<&str>, url: &str) -> String {
+    let from_header = disposition.and_then(|value| {
+        value.split(';').find_map(|param| {
+            let (key, value) = param.trim().split_once('=')?;
+            key.trim()
+                .eq_ignore_ascii_case("filename")
+                .then(|| value.trim().trim_matches('"').to_owned())
+        })
+    });
+    let from_url = || {
+        Url::parse(url)
+            .ok()?
+            .path_segments()?
+            .next_back()
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                url::form_urlencoded::parse(format!("n={s}").as_bytes())
+                    .next()
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_else(|| s.to_owned())
+            })
+    };
+    let mut name = String::new();
+    for ch in from_header
+        .or_else(from_url)
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\'))
+    {
+        if name.len() + ch.len_utf8() > 255 {
+            break;
+        }
+        name.push(ch);
+    }
+    if name.trim().is_empty() {
+        "download".into()
+    } else {
+        name
+    }
 }
 fn listed(host: &str, hosts: &str) -> bool {
     hosts
@@ -649,6 +916,13 @@ pub fn simulate(task: &Task) -> Outcome {
     let Some(body) = mock.get("body") else {
         return failure(FailureCode::InvalidConfig, false);
     };
+    if spec.response_type == "file" && (200..300).contains(&status) {
+        // Simulations store nothing: the fixture supplies the file reference.
+        return match file_reference(body) {
+            Some(file) => file_response(status as u16, Some(&file.content_type), &file),
+            None => failure(FailureCode::InvalidConfig, false),
+        };
+    }
     let bytes = if spec.response_type == "text" {
         match body.as_str() {
             Some(s) => s.as_bytes().to_vec(),
@@ -690,6 +964,6 @@ pub fn manifest() -> NodeManifest {
         version: 1,
         output_ports: vec!["success".into(), "error".into()],
         has_external_side_effects: true,
-        config_schema: json!({"type":"object","required":["url"],"properties":{"url":{"type":"string","format":"uri"},"method":{"anyOf":[{"enum":["GET","HEAD","POST","PUT","PATCH","DELETE"]},{"type":"string","pattern":"^(?:[Gg][Ee][Tt]|[Hh][Ee][Aa][Dd]|[Pp][Oo][Ss][Tt]|[Pp][Uu][Tt]|[Pp][Aa][Tt][Cc][Hh]|[Dd][Ee][Ll][Ee][Tt][Ee])$"}],"description":"HTTP method; uppercase recommended, case-insensitive for compatibility"},"query":{"oneOf":[{"type":"object"},{"type":"string"}]},"headers":{"oneOf":[{"type":"object"},{"type":"string"}]},"body":{},"authentication":{"enum":["none","basic"]},"username":{"type":"string"},"passwordSecret":{"type":"string"},"responseType":{"enum":["json","text"]},"simulationResponse":{}}}),
+        config_schema: json!({"type":"object","required":["url"],"properties":{"url":{"type":"string","format":"uri"},"method":{"anyOf":[{"enum":["GET","HEAD","POST","PUT","PATCH","DELETE"]},{"type":"string","pattern":"^(?:[Gg][Ee][Tt]|[Hh][Ee][Aa][Dd]|[Pp][Oo][Ss][Tt]|[Pp][Uu][Tt]|[Pp][Aa][Tt][Cc][Hh]|[Dd][Ee][Ll][Ee][Tt][Ee])$"}],"description":"HTTP method; uppercase recommended, case-insensitive for compatibility"},"query":{"oneOf":[{"type":"object"},{"type":"string"}]},"headers":{"oneOf":[{"type":"object"},{"type":"string"}]},"body":{},"bodyType":{"enum":["json","text","form","file","multipart"],"default":"json","description":"json sends the body as JSON; text sends a string; form sends an object of scalars (or arrays of them) URL-encoded; file sends one workspace file reference's bytes; multipart sends an object whose values are scalars or file references as multipart/form-data."},"authentication":{"enum":["none","basic"]},"username":{"type":"string"},"passwordSecret":{"type":"string"},"responseType":{"enum":["json","text","file"],"description":"file saves a PDF, PNG, JPEG or WebP response of up to 4 MiB to workspace file storage (requires the FILES bucket) and returns a file reference as body."},"simulationResponse":{}}}),
     }
 }

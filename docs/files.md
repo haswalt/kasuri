@@ -8,4 +8,6 @@ Email Trigger exposes `attachments` and `attachmentsSkipped`. Skip counts includ
 
 In a **Clairic** node following Email Trigger, select `/attachments` under **Attachments** and `/body` under **Text to read**. With a nonempty file list, text is optional. Clairic resolves references only in the active workspace and checks the stored size and media type before sending bytes to Workers AI. A reference from another workspace, a URL, or an expired file cannot be resolved. Simulations validate the metadata and use fixture answers without reading R2 or calling the model.
 
+**HTTP Request** can also produce and send file references: `"responseType":"file"` downloads a PDF or image into the same storage, and `bodyType` `file` or `multipart` uploads referenced files, for example an email attachment, to another service. See [body types and files](connectors.md#body-types-and-files).
+
 Try the [offline attachment example](../examples/workflows/35-clairic-booking-attachment.json) to see a PDF reference produce typed booking details. It uses synthetic metadata and contains no file bytes.
