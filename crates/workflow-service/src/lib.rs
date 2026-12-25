@@ -634,6 +634,15 @@ pub struct WebhookAuth {
     pub authentication: String,
     pub query_parameter: String,
     pub signing_secret: String,
+    /// Accepted HTTP methods; records stored before this existed accept POST.
+    #[serde(default = "post_only")]
+    pub methods: Vec<String>,
+    /// Browser origins allowed to call the endpoint (`*` for any).
+    #[serde(default)]
+    pub cors_origins: Vec<String>,
+}
+fn post_only() -> Vec<String> {
+    vec!["POST".into()]
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebhookEvent {
@@ -1109,6 +1118,9 @@ impl Workspace {
                 if node.kind == "Webhook" {
                     connectors_webhook::context::selection(&node.config)
                         .map_err(|_| error(400, "Invalid request context field selection"))?;
+                    connectors_webhook::ingress::methods(&node.config)
+                        .and(connectors_webhook::ingress::cors_origins(&node.config))
+                        .map_err(|invalid| error(400, invalid.0))?;
                     match node
                         .config
                         .get("authentication")
@@ -1972,6 +1984,12 @@ impl Workspace {
                     authentication: text("authentication", "bearer"),
                     query_parameter: text("queryParameter", "key"),
                     signing_secret: text("signingSecret", ""),
+                    methods: trigger
+                        .and_then(|t| connectors_webhook::ingress::methods(&t.config).ok())
+                        .unwrap_or_else(post_only),
+                    cors_origins: trigger
+                        .and_then(|t| connectors_webhook::ingress::cors_origins(&t.config).ok())
+                        .unwrap_or_default(),
                 }
             })
             .collect()

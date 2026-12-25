@@ -250,23 +250,92 @@ impl WorkflowWorkspace {
         };
         Ok(Some(response))
     }
-    pub(crate) async fn incoming_webhook(&self, mut req: Request) -> Result<Response> {
+    /// The methods and CORS origins of an active endpoint, from the committed
+    /// auth records (or the workspace, for one saved before they existed).
+    fn webhook_policy(
+        &self,
+        endpoint: &str,
+        legacy_workflow: Option<&str>,
+    ) -> Result<Option<(Vec<String>, Vec<String>)>> {
+        let auth = match self.committed_webhook_auth(endpoint, legacy_workflow)? {
+            Some(auth) => auth,
+            None => self.load()?.webhook_auth().into_iter().find(|auth| {
+                auth.endpoint_id == endpoint
+                    && legacy_workflow.is_none_or(|id| auth.workflow_id == id)
+            }),
+        };
+        Ok(auth
+            .filter(|auth| auth.state == "active")
+            .map(|auth| (auth.methods, auth.cors_origins)))
+    }
+    /// A webhook request: CORS preflight, the endpoint's method check, then
+    /// delivery. Responses to an allowed browser origin carry CORS headers.
+    pub(crate) async fn incoming_webhook(&self, req: Request) -> Result<Response> {
+        use connectors_webhook::ingress;
         let path = req.url()?.path().to_string();
+        let Some((endpoint, legacy_workflow)) = self.webhook_route(&path) else {
+            return api_error(404, "Webhook not found");
+        };
+        let method = req.method().to_string().to_ascii_uppercase();
+        let origin = req.headers().get("Origin")?;
+        let policy = self.webhook_policy(&endpoint, legacy_workflow.as_deref())?;
+        let allowed = origin
+            .as_deref()
+            .zip(policy.as_ref())
+            .and_then(|(origin, (_, origins))| ingress::allowed_origin(origins, origin));
+        let mut response = if method == "OPTIONS" {
+            let requested = req
+                .headers()
+                .get("Access-Control-Request-Method")?
+                .unwrap_or_default();
+            match &policy {
+                None => api_error(404, "Webhook not found")?,
+                Some((methods, _)) if allowed.is_some() && methods.contains(&requested) => {
+                    let mut response = Response::empty()?.with_status(204);
+                    let headers = response.headers_mut();
+                    headers.set("Access-Control-Allow-Methods", &methods.join(", "))?;
+                    headers.set("Access-Control-Allow-Headers", ingress::ALLOWED_HEADERS)?;
+                    headers.set("Access-Control-Max-Age", "600")?;
+                    response
+                }
+                Some(_) => api_error(403, "This origin or method may not call this webhook")?,
+            }
+        } else if !ingress::METHODS.contains(&method.as_str()) {
+            api_error(405, "Method not allowed")?
+        } else if let Some((methods, _)) = policy.as_ref().filter(|(m, _)| !m.contains(&method)) {
+            let mut response = api_error(405, "This webhook doesn't accept this method")?;
+            response.headers_mut().set("Allow", &methods.join(", "))?;
+            response
+        } else {
+            self.deliver_webhook(req, &method).await?
+        };
+        if let Some(allowed) = allowed {
+            let headers = response.headers_mut();
+            headers.set("Access-Control-Allow-Origin", &allowed)?;
+            headers.append("Vary", "Origin")?;
+        }
+        Ok(response)
+    }
+    /// The endpoint and (for legacy URLs) workflow a webhook path addresses in
+    /// this workspace.
+    fn webhook_route(&self, path: &str) -> Option<(String, Option<String>)> {
         let parts: Vec<_> = path.trim_matches('/').split('/').collect();
-        let own_id = self.state.id().to_string();
         let (workspace_id, legacy_workflow, endpoint) = match parts.as_slice() {
             ["hooks", workspace, endpoint] => (*workspace, None, *endpoint),
             ["api", "hooks", workspace, workflow, endpoint] => {
                 (*workspace, Some(*workflow), *endpoint)
             }
-            _ => return api_error(404, "Webhook not found"),
+            _ => return None,
         };
-        if workspace_id != own_id {
+        (workspace_id == self.state.id().to_string())
+            .then(|| (endpoint.to_owned(), legacy_workflow.map(str::to_owned)))
+    }
+    async fn deliver_webhook(&self, mut req: Request, method: &str) -> Result<Response> {
+        let path = req.url()?.path().to_string();
+        let Some((endpoint, legacy_workflow)) = self.webhook_route(&path) else {
             return api_error(404, "Webhook not found");
-        }
-        if req.method() != Method::Post {
-            return api_error(405, "Webhooks accept POST requests");
-        }
+        };
+        let (endpoint, legacy_workflow) = (endpoint.as_str(), legacy_workflow.as_deref());
         let content_type = req.headers().get("Content-Type")?.unwrap_or_default();
         let media_type = content_type
             .split(';')
@@ -276,13 +345,16 @@ impl WorkflowWorkspace {
             .to_ascii_lowercase();
         let json_body = media_type == "application/json" || media_type.ends_with("+json");
         let mut body = Vec::new();
-        let mut stream = req.stream()?;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            if body.len() + chunk.len() > MAX_WEBHOOK_BYTES {
-                return api_error(413, "Webhook payload exceeds 32 KiB");
+        // A request without a body (typically GET or DELETE) has no stream to read.
+        if req.inner().body().is_some() {
+            let mut stream = req.stream()?;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                if body.len() + chunk.len() > MAX_WEBHOOK_BYTES {
+                    return api_error(413, "Webhook payload exceeds 32 KiB");
+                }
+                body.extend(chunk);
             }
-            body.extend(chunk);
         }
         // Reject unknown endpoints and bad credentials from the committed auth table
         // before loading the workspace, so failed requests stay cheap. Accepted
@@ -345,9 +417,17 @@ impl WorkflowWorkspace {
         if !authenticated {
             return api_error(401, "Webhook authentication failed");
         }
+        // The committed records may predate the setting: the live trigger decides.
+        if !connectors_webhook::ingress::methods(&trigger.config)
+            .unwrap_or_default()
+            .iter()
+            .any(|m| m == method)
+        {
+            return api_error(405, "This webhook doesn't accept this method");
+        }
         let mut context = match connectors_webhook::context::capture(
             &trigger.config,
-            "POST",
+            method,
             &path,
             req.headers().entries(),
             req.url()?
@@ -374,7 +454,10 @@ impl WorkflowWorkspace {
             Ok(text) => text,
             Err(_) => return api_error(400, "Webhook body must be UTF-8"),
         };
-        let payload = if json_body {
+        let payload = if body.is_empty() && matches!(method, "GET" | "DELETE") {
+            // Nothing was sent: read the query or headers through Request Context.
+            Value::Null
+        } else if json_body {
             serde_json::from_slice(&body).unwrap_or_else(|_| json!(text))
         } else {
             json!(text)

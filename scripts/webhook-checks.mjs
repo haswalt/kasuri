@@ -54,6 +54,25 @@ export async function checkWebhooks(origin,restart){
 
  assert.equal((await post(keyed+'&secret_key=wrong')).status,401)
  assert.equal((await post(publicEndpoint.path,{Authorization:'Bearer '+publicEndpoint.token})).status,401)
+ // Endpoints without a methods setting keep accepting POST only.
+ const legacyGet=await fetch(origin+keyed);assert.equal(legacyGet.status,405);assert.equal(legacyGet.headers.get('allow'),'POST')
  await api('workflows/public-hook/pause','POST')
- console.log('Webhook checks passed: optional authentication, independent deliveries, bearer/query keys, legacy and event-free HMAC, immutable live auth, rotation, bounds, immutable selected request context, credential exclusion, restart persistence and session isolation.')
+
+ // Methods and CORS: a public GET/POST endpoint callable from one browser origin.
+ const methodDoc={schemaVersion:1,id:'method-hook',name:'Method hook',status:'draft',updatedAt:'',nodes:[{id:'start',type:'Webhook',label:'Verify',config:{authentication:'none',methods:['GET','POST'],corsOrigins:['https://app.example.com'],contextQuery:['challenge']}},{id:'request',type:'Request Context',label:'Read request',config:{part:'metadata'}}],edges:[{id:'m',source:'start',target:'request'}]}
+ // Drafts may be incomplete; publishing refuses an unsupported method.
+ await api('workflows/method-hook','PUT',{...methodDoc,nodes:[{...methodDoc.nodes[0],config:{authentication:'none',methods:['TRACE']}},methodDoc.nodes[1]]});await assert.rejects(api('workflows/method-hook/publish','POST'))
+ await api('workflows/method-hook','PUT',methodDoc);const methodEndpoint=await api('workflows/method-hook/webhook/rotate','POST');await api('workflows/method-hook/publish','POST')
+ const app='https://app.example.com'
+ const got=await fetch(origin+methodEndpoint.path+'?challenge=abc');assert.equal(got.status,202)
+ let methodRun=await api('runs/'+(await got.json()).runId);for(let i=0;i<50&&methodRun.status==='running';i++){await sleep(100);methodRun=await api('runs/'+methodRun.id)}
+ assert.equal(methodRun.input,null);const seen=methodRun.nodes.find(n=>n.id==='request').output.request;assert.equal(seen.method,'GET');assert.deepEqual(seen.query,{challenge:['abc']})
+ const put=await fetch(origin+methodEndpoint.path,{method:'PUT',body:'{}'});assert.equal(put.status,405);assert.equal(put.headers.get('allow'),'GET, POST')
+ const preflight=await fetch(origin+methodEndpoint.path,{method:'OPTIONS',headers:{Origin:app,'Access-Control-Request-Method':'POST'}});assert.equal(preflight.status,204)
+ assert.equal(preflight.headers.get('access-control-allow-origin'),app);assert.equal(preflight.headers.get('access-control-allow-methods'),'GET, POST')
+ for(const [from,requested] of [['https://evil.example','POST'],[app,'PUT']]){const refused=await fetch(origin+methodEndpoint.path,{method:'OPTIONS',headers:{Origin:from,'Access-Control-Request-Method':requested}});assert.equal(refused.status,403,from+requested);assert.equal(refused.headers.get('access-control-allow-origin'),from===app?app:null)}
+ const browser=await fetch(origin+methodEndpoint.path,{method:'POST',headers:{Origin:app,'Content-Type':'application/json'},body:'{"a":1}'});assert.equal(browser.status,202);assert.equal(browser.headers.get('access-control-allow-origin'),app)
+ const foreign=await fetch(origin+methodEndpoint.path,{method:'POST',headers:{Origin:'https://evil.example','Content-Type':'application/json'},body:'{}'});assert.equal(foreign.status,202);assert.equal(foreign.headers.get('access-control-allow-origin'),null)
+ await api('workflows/method-hook/pause','POST')
+ console.log('Webhook checks passed: optional authentication, independent deliveries, bearer/query keys, legacy and event-free HMAC, immutable live auth, rotation, bounds, immutable selected request context, credential exclusion, restart persistence, session isolation, configurable methods and CORS.')
 }

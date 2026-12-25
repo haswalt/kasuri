@@ -2,9 +2,12 @@ import { useState } from 'react'
 import type { Json } from '../../../../packages/contracts/src/index'
 import { Button } from '../design/ui'
 import { styles } from '../design/styles'
+import { css } from '../../styled-system/css'
 import { decodeJson } from '../lib/input-hints'
 
 const defaults = ['content-type', 'x-kasuri-event-id']
+const httpMethods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
+const originPattern = /^https:\/\/[a-z0-9.-]+(:\d+)?$|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/
 const validName = /^[a-z0-9_-]{1,64}$/i
 const authenticationOptions = [
   ['none', 'Public · no authentication'], ['bearer', 'Bearer token'],
@@ -54,6 +57,40 @@ function CapturedNames({ label, singular, value, onChange, headers = false }: {
   </fieldset>
 }
 
+function AllowedOrigins({ value, onChange }: { value: Json | undefined, onChange: (origins: string[] | undefined) => void }) {
+  const [draft, setDraft] = useState('')
+  const origins = Array.isArray(value) ? value.filter((o): o is string => typeof o === 'string') : []
+  const candidate = draft.trim().toLowerCase()
+  const wildcard = origins.includes('*')
+  const canAdd = !wildcard && origins.length < 16 && !origins.includes(candidate) &&
+    (candidate === '*' ? origins.length === 0 : originPattern.test(candidate))
+  function add() {
+    if (!canAdd) return
+    onChange([...origins, candidate])
+    setDraft('')
+  }
+  return <fieldset className={styles.conditionRow}>
+    <legend>Browser origins</legend>
+    <p>Websites allowed to call this webhook from a browser. Servers can call it either way.</p>
+    {!origins.length && <p>None: browsers can't read responses.</p>}
+    {origins.map(origin => <div className={styles.metadataRow} key={origin}>
+      <code>{origin === '*' ? '* (any website)' : origin}</code>
+      <Button type="button" visual="ghost" aria-label={`Remove ${origin}`} onClick={() => {
+        const next = origins.filter(o => o !== origin)
+        onChange(next.length ? next : undefined)
+      }}>Remove</Button>
+    </div>)}
+    {!wildcard && <label>Origin
+      <input maxLength={200} value={draft} placeholder="https://app.example.com"
+        onChange={event => setDraft(event.target.value)} onKeyDown={event => {
+          if (event.key === 'Enter') { event.preventDefault(); add() }
+        }} />
+    </label>}
+    {candidate && !canAdd && !wildcard && <p>Use an origin like https://app.example.com (no path), or * on its own.</p>}
+    {!wildcard && <Button type="button" disabled={!canAdd} onClick={add}>Add origin</Button>}
+  </fieldset>
+}
+
 export function WebhookBuilder({ config, onChange }: {
   config: Record<string, Json>
   onChange: (config: Record<string, Json>) => void
@@ -77,6 +114,35 @@ export function WebhookBuilder({ config, onChange }: {
         placeholder="incoming_webhook_key" onChange={event => onChange({ ...config, signingSecret: event.target.value })} />
       <small>Use the name configured in the Worker’s HTTP_SECRETS setting.</small>
     </label>}
+    <fieldset className={styles.conditionRow}>
+      <legend>Accepted methods</legend>
+      <div className={css({ display: 'flex', flexDirection: 'row', flexWrap: 'wrap', gap: '16px' })}>
+      {httpMethods.map(method => {
+        const selected = Array.isArray(config.methods) ? config.methods : ['POST']
+        const checked = selected.includes(method)
+        return <label key={method} className={css({ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: '6px' })}>
+          <input type="checkbox" className={css({ width: '16px', height: '16px', flexShrink: 0 })} checked={checked} disabled={checked && selected.length === 1}
+            onChange={() => {
+              const next = httpMethods.filter(m => m === method ? !checked : selected.includes(m))
+              const updated = { ...config }
+              if (next.length === 1 && next[0] === 'POST') delete updated.methods
+              else updated.methods = next
+              onChange(updated)
+            }} />{method}
+        </label>
+      })}
+      </div>
+      <small>GET and DELETE requests start the run with no input; read the query through a Request Context node.</small>
+    </fieldset>
+    <details open={config.corsOrigins !== undefined || undefined}>
+      <summary>Browser access (CORS)</summary>
+      <AllowedOrigins value={config.corsOrigins} onChange={corsOrigins => {
+        const next = { ...config }
+        if (corsOrigins) next.corsOrigins = corsOrigins
+        else delete next.corsOrigins
+        onChange(next)
+      }} />
+    </details>
     <details open={config.contextHeaders !== undefined || config.contextQuery !== undefined || undefined}>
       <summary>Request headers and query parameters</summary>
       <div className={styles.conditionBuilder}>
