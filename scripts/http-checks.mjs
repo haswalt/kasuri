@@ -29,6 +29,8 @@ export async function checkHttp(origin){
  assert.deepEqual(await sent({ bodyType: 'text', body: 'plain words' }), { type: 'text/plain; charset=utf-8', text: 'plain words' })
  assert.deepEqual(await sent({ bodyType: 'form', body: { grant_type: 'client_credentials', name: { $input: '/name' } } }), { type: 'application/x-www-form-urlencoded', text: 'grant_type=client_credentials&name=Ada' })
  assert.deepEqual(await sent({ bodyType: 'multipart', body: { greeting: 'hello "there"', name: { $input: '/name' } } }), { type: 'multipart', fields: { greeting: 'hello "there"', name: 'Ada' } })
+ // Expression values are resolved by the engine before the request is built.
+ assert.deepEqual(await sent({ body: { greeting: { $expr: { op: 'concat', args: [{ op: 'literal', value: 'Hello ' }, { op: 'trigger', path: '/name' }] } }, count: { $expr: { op: 'add', args: [{ op: 'literal', value: 1 }, { op: 'literal', value: 2 }] } } } }), { type: 'application/json', text: '{"count":3,"greeting":"Hello Ada"}' })
  // Saving a response as a file needs the FILES bucket, which this installation doesn't bind.
  await workflow({ url: 'https://fixture.example/report.pdf', responseType: 'file' })
  run = await finish(await start())

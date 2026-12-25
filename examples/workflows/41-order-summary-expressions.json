@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "id": "41-order-summary-expressions",
+  "name": "Quote shipping and reply with an order summary",
+  "description": "Expression values in HTTP, IF and Respond settings read the trigger and earlier steps directly, without an Expressions node.",
+  "status": "draft",
+  "revision": 0,
+  "updatedAt": "",
+  "nodes": [
+    {
+      "id": "start",
+      "type": "Webhook",
+      "label": "Order received",
+      "config": { "authentication": "none" }
+    },
+    {
+      "id": "order",
+      "type": "Map / Transform",
+      "label": "Look up order",
+      "config": { "mapping": { "price": 1250, "quantity": 3, "currency": "GBP" } }
+    },
+    {
+      "id": "shipping",
+      "type": "HTTP Request",
+      "label": "Quote shipping",
+      "config": {
+        "url": "https://shipping.example/quotes",
+        "method": "POST",
+        "body": {
+          "orderId": { "$expr": { "op": "coalesce", "args": [{ "op": "trigger", "path": "/orderId" }, { "op": "literal", "value": "ORD-1001" }] } },
+          "units": { "$expr": { "op": "node", "nodeId": "order", "path": "/quantity" } }
+        },
+        "simulationResponse": { "status": 200, "body": { "carrier": "Parcelwise", "maxUnits": 10, "days": 2 } }
+      }
+    },
+    {
+      "id": "capacity",
+      "type": "IF / Condition",
+      "label": "Carrier takes every unit?",
+      "config": {
+        "match": "all",
+        "conditions": [
+          { "field": "/body/maxUnits", "operator": "greater_or_equal", "value": { "$expr": { "op": "node", "nodeId": "order", "path": "/quantity" } } }
+        ]
+      }
+    },
+    {
+      "id": "respond",
+      "type": "Respond to Webhook",
+      "label": "Reply with summary",
+      "config": {
+        "status": 200,
+        "body": {
+          "orderId": { "$expr": { "op": "coalesce", "args": [{ "op": "trigger", "path": "/orderId" }, { "op": "literal", "value": "ORD-1001" }] } },
+          "total": { "$expr": { "op": "multiply", "args": [{ "op": "node", "nodeId": "order", "path": "/price" }, { "op": "node", "nodeId": "order", "path": "/quantity" }] } },
+          "currency": { "$expr": { "op": "node", "nodeId": "order", "path": "/currency" } },
+          "fulfilment": "ready",
+          "shipping": { "$expr": { "op": "node", "nodeId": "shipping", "path": "/body" } }
+        }
+      }
+    },
+    {
+      "id": "split",
+      "type": "Respond to Webhook",
+      "label": "Reply: needs splitting",
+      "config": {
+        "status": 202,
+        "body": {
+          "orderId": { "$expr": { "op": "coalesce", "args": [{ "op": "trigger", "path": "/orderId" }, { "op": "literal", "value": "ORD-1001" }] } },
+          "fulfilment": "split_shipment"
+        }
+      }
+    }
+  ],
+  "edges": [
+    { "id": "a", "source": "start", "target": "order" },
+    { "id": "b", "source": "order", "target": "shipping" },
+    { "id": "c", "source": "shipping", "target": "capacity" },
+    { "id": "d", "source": "capacity", "sourcePort": "true", "target": "respond" },
+    { "id": "e", "source": "capacity", "sourcePort": "false", "target": "split" }
+  ]
+}

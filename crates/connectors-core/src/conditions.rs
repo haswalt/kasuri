@@ -41,8 +41,18 @@ fn pointer(field: &str) -> Result<String, FailureCode> {
         .map(|s| format!("/{}", s.replace('~', "~0").replace('/', "~1")))
         .collect())
 }
+/// An unresolved `{"$expr": …}` operand, seen only when a definition is validated: the
+/// engine replaces it before the node runs, and the resolved value is checked then.
+fn deferred(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|o| o.len() == 1 && o.contains_key("$expr"))
+}
 fn expected(rule: &Map<String, Value>) -> Result<Value, FailureCode> {
     let value = rule.get("value").ok_or(FailureCode::InvalidConfig)?;
+    if deferred(value) {
+        return Ok(value.clone());
+    }
     let Some(kind) = rule.get("valueType") else {
         return Ok(value.clone());
     };
@@ -131,10 +141,14 @@ fn rules(config: &Map<String, Value>) -> Result<(bool, Vec<Rule>), FailureCode> 
             operator,
             "greater_than" | "greater_or_equal" | "less_than" | "less_or_equal"
         ) && !value.is_number()
+            && !deferred(&value)
         {
             return bad();
         }
-        if matches!(operator, "starts_with" | "ends_with") && !value.is_string() {
+        if matches!(operator, "starts_with" | "ends_with")
+            && !value.is_string()
+            && !deferred(&value)
+        {
             return bad();
         }
         rules.push(Rule {

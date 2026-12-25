@@ -12,6 +12,7 @@ import { ClairicBuilder } from './ClairicBuilder'
 import { SentryBuilder } from './SentryBuilder'
 import { McpClientBuilder } from './McpClientBuilder'
 import { InputBindingsBuilder } from './InputBindingsBuilder'
+import { ExpressionScope } from './ExpressionBuilder'
 import { ExpressionBuilder } from './ExpressionBuilder'
 import { TransformBuilder } from './TransformBuilder'
 import { DataCommandBuilder } from './DataCommandBuilder'
@@ -635,6 +636,7 @@ export function WorkflowEditor({
                         onChange={(e) => editNode({ label: e.target.value })}
                       />
                     </label>
+                    <ExpressionScope.Provider value={['HTTP Request','IF / Condition','Switch / Router'].includes(node.type)?{workflow,nodeId:node.id,hints:inputHints,nodeHints:id=>workflowInputHints(workflow,id,result,input,true),triggerHints:workflowInputHints(workflow,workflow.nodes.find(n=>isTrigger(n.type))?.id,result,input)}:null}>
                     {node.type==='MCP Client'?<McpClientBuilder key={`mcp:${node.id}`} config={node.config} hints={inputHints} onChange={config=>editNode({config})}/>:node.type==='Clairic'?<ClairicBuilder key={`clairic:${node.id}`} config={node.config} hints={inputHints} onChange={config=>editNode({config})}/>:node.type==='Map / Transform'?<TransformBuilder key={`mapping:${node.id}`} config={node.config} hints={inputHints} onChange={config=>editNode({config})}/>
                     :node.type==='Data Tables'||node.type==='Context Store'?<DataCommandBuilder key={`data:${node.id}`} workflow={workflow} nodeId={node.id} config={node.config}
                       kind={node.type==='Data Tables'?'table':'context'} hints={inputHints} onChange={config=>editNode({config})}/>
@@ -833,6 +835,7 @@ export function WorkflowEditor({
                             ? 'Five-field cron in an IANA time zone. Publish to register the schedule.'
                             : 'Configuration is validated by the Rust connector before execution.'}
                     </div>}
+                    </ExpressionScope.Provider>
                   </>
                 ) : tab === 'Settings' ? (
                   <>

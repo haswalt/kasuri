@@ -88,5 +88,6 @@ For dashboard import/export, [sample JSON records](datasets/records.json) and eq
 | [26-expressions-router](workflows/26-expressions-router.json) | Typed arithmetic/text, prior-output references, named routing and selected-branch Merge. |
 | [27-merge-collections](workflows/27-merge-collections.json) | Explicit append order and full outer combination by key. |
 | [28-date-expressions](workflows/28-date-expressions.json) | RFC 3339 parsing, millisecond arithmetic, UTC formatting and missing-value checks. |
+| [41-order-summary-expressions](workflows/41-order-summary-expressions.json) | `{"$expr": …}` values in HTTP, IF and Respond settings, with a default for a missing order ID. |
 
 These examples need only import and simulation with `{}`; they contain synthetic data and no credentials.

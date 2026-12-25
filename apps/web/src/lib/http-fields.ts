@@ -43,6 +43,7 @@ export function workspaceHeaderValue(alias: string, scheme: string): Json {
 }
 
 export function httpQueryValue(value: Json) {
+  if (value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 1 && '$expr' in value) return { source: 'expression' } as const
   const pointer = reference(value, '$input')
   if (pointer !== undefined) return { source: 'input', pointer } as const
   if (value === null) return { source: 'null', value } as const

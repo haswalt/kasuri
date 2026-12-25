@@ -77,13 +77,14 @@ pub fn validate_node(node: &workflow_schema::Node, graph: &Workflow) -> Result<(
         if node.config.keys().any(|k| {
             !matches!(
                 k.as_str(),
-                "workflowId" | "revision" | "mode" | "inputPointer"
+                "workflowId" | "revision" | "mode" | "inputPointer" | "input"
             )
-        }) || node
-            .config
-            .get("workflowId")
-            .and_then(Value::as_str)
-            .is_none_or(|id| id.is_empty() || id.len() > 256)
+        }) || (node.config.contains_key("input") && node.config.contains_key("inputPointer"))
+            || node
+                .config
+                .get("workflowId")
+                .and_then(Value::as_str)
+                .is_none_or(|id| id.is_empty() || id.len() > 256)
             || !matches!(
                 node.config
                     .get("mode")
@@ -436,17 +437,21 @@ impl Workspace {
             .get(&target_key(&task.node))
             .cloned()
             .ok_or_else(|| error(409, "Pinned child is unavailable"))?;
-        let input = task
-            .input
-            .pointer(
-                task.node
-                    .config
-                    .get("inputPointer")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            )
-            .cloned()
-            .ok_or_else(|| error(400, "Child input is missing"))?;
+        // An `input` setting holds a value the engine already resolved from expressions.
+        let input = if let Some(input) = task.node.config.get("input") {
+            Some(input.clone())
+        } else {
+            task.input
+                .pointer(
+                    task.node
+                        .config
+                        .get("inputPointer")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                )
+                .cloned()
+        }
+        .ok_or_else(|| error(400, "Child input is missing"))?;
         let trigger = graph
             .nodes
             .iter()

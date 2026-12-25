@@ -86,7 +86,7 @@ Response timing is expressed by node placement, with no async/sync switch on the
 
 A workflow containing a response node waits up to five seconds from acceptance. Workflows without one retain their immediate `202` acknowledgement. Different conditional branches can contain different response nodes; only the selected branch should respond. A second response attempt fails that node with `duplicate_response`; it does not overwrite or resend the original response. Future parallel races must select/join explicitly before one response node.
 
-The response node sets `status` (default 200), `responseType` (`json` or `text`), optional `headers` and `body`. Bodies/header values support explicit `{"$input":"/pointer"}` references. JSON fields also accept JSON text from the editor. The node passes its input onward unchanged. Simulation and manual Run now produce a preview, including the proposed response in run details, without opening or submitting an HTTP response.
+The response node sets `status` (default 200), `responseType` (`json` or `text`), optional `headers` and `body`. Bodies/header values support explicit `{"$input":"/pointer"}` references, and `status`, `headers` and `body` values can be `{"$expr": …}` expressions that read the trigger and earlier steps ([expressions in connector settings](expressions.md#expressions-in-connector-settings)). JSON fields also accept JSON text from the editor. The node passes its input onward unchanged. Simulation and manual Run now produce a preview, including the proposed response in run details, without opening or submitting an HTTP response.
 
 ```json
 {"status":201,"responseType":"json","headers":{"X-Result":"created"},"body":{"accepted":{"$input":"/accepted"}}}

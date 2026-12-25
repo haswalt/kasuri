@@ -978,6 +978,50 @@ impl Workspace {
                         return Err(fail("Input bindings may reference graph ancestors only"));
                     }
                 }
+                if connectors_core::expressions::has_config_bindings(&node.kind, &node.config)
+                    || serde_json::to_string(&node.config).is_ok_and(|t| t.contains("\"$expr\""))
+                {
+                    let fail = |message: &str| {
+                        let mut failure = error(400, message);
+                        failure.diagnostics.push(
+                            workflow_schema::Diagnostic::new(
+                                "INVALID_EXPRESSION_BINDING",
+                                format!("/nodes/{node_index}/config"),
+                                message,
+                            )
+                            .node(&node.id, &node.kind),
+                        );
+                        failure
+                    };
+                    let refs = connectors_core::expressions::validate_config(
+                        &node.kind,
+                        &node.config,
+                    )
+                    .map_err(|_| {
+                        let keys = connectors_core::expressions::binding_keys(&node.kind);
+                        fail(&if keys.is_empty() {
+                            format!("{} settings don't accept {{\"$expr\": …}} values", node.kind)
+                        } else {
+                            format!(
+                                "Invalid or over-budget {{\"$expr\": …}} value; {} accepts them only in {}",
+                                node.kind,
+                                keys.join(", ")
+                            )
+                        })
+                    })?;
+                    let mut ancestors = std::collections::BTreeSet::new();
+                    let mut pending = vec![node.id.clone()];
+                    while let Some(id) = pending.pop() {
+                        for edge in document.graph.edges.iter().filter(|e| e.target == id) {
+                            if ancestors.insert(edge.source.clone()) {
+                                pending.push(edge.source.clone());
+                            }
+                        }
+                    }
+                    if refs.iter().any(|id| !ancestors.contains(id)) {
+                        return Err(fail("Expressions may reference graph ancestors only"));
+                    }
+                }
                 if node.kind == "Map / Transform" {
                     let mapping = node.config.get("mapping").cloned().unwrap_or(Value::Null);
                     let mapping = if let Value::String(text) = mapping {
@@ -2338,7 +2382,7 @@ pub fn manifests() -> Vec<connector_sdk::NodeManifest> {
     manifests.push(connector_sdk::NodeManifest{kind:"Each / Loop".into(),version:1,config_schema:json!({"type":"object","properties":{"workflowId":{"type":"string"},"revision":{"type":"integer","minimum":1},"arrayPointer":{"type":"string"},"concurrency":{"anyOf":[{"enum":[1,2,4]},{"type":"string","pattern":"^\\+?0*[124]$"}]},"failurePolicy":{"enum":["fail","collect"]}},"required":["workflowId"],"additionalProperties":false}),output_ports:vec!["success".into(),"error".into()],has_external_side_effects:true});
 
     manifests.push(connector_sdk::NodeManifest{kind:"Execute Workflow Trigger".into(),version:1,config_schema:json!({"type":"object","properties":{"outputNodeId":{"type":"string"},"inputSchema":{},"outputSchema":{}},"required":["outputNodeId"],"additionalProperties":false}),output_ports:vec!["success".into(),"error".into()],has_external_side_effects:false});
-    manifests.push(connector_sdk::NodeManifest{kind:"Execute Workflow".into(),version:1,config_schema:json!({"type":"object","properties":{"workflowId":{"type":"string"},"revision":{"type":"integer","minimum":1},"mode":{"enum":["await","background"]},"inputPointer":{"type":"string"}},"required":["workflowId"],"additionalProperties":false}),output_ports:vec!["success".into(),"error".into()],has_external_side_effects:true});
+    manifests.push(connector_sdk::NodeManifest{kind:"Execute Workflow".into(),version:1,config_schema:json!({"type":"object","properties":{"workflowId":{"type":"string"},"revision":{"type":"integer","minimum":1},"mode":{"enum":["await","background"]},"inputPointer":{"type":"string"},"input":{"description":"A value for the child's input, usually {\"$expr\": …}; replaces inputPointer."}},"required":["workflowId"],"additionalProperties":false}),output_ports:vec!["success".into(),"error".into()],has_external_side_effects:true});
 
     manifests.push(connectors_http::manifest());
     manifests.push(connectors_clairic::manifest());
@@ -2348,5 +2392,8 @@ pub fn manifests() -> Vec<connector_sdk::NodeManifest> {
     manifests.extend(connectors_data::manifests());
     manifests.push(connector_sdk::NodeManifest{kind:"Respond to Webhook".into(),version:1,config_schema:json!({"type":"object","properties":{"status":{"oneOf":[{"type":"integer","minimum":200,"maximum":599},{"type":"string","description":"Numeric status or JSON-encoded $input reference"},{"type":"object","properties":{"$input":{"type":"string"}},"required":["$input"],"additionalProperties":false}],"default":200},"responseType":{"enum":["json","text"]},"headers":{"oneOf":[{"type":"object"},{"type":"string","description":"JSON-encoded response headers"}]},"body":{}},"additionalProperties":false}),output_ports:vec!["success".into(),"error".into()],has_external_side_effects:true});
     manifests.push(connector_sdk::NodeManifest {kind:"Request Context".into(),version:1,config_schema:json!({"type":"object","properties":{"part":{"enum":["metadata","body","raw_body","headers","query"]}},"additionalProperties":false}),output_ports:vec!["success".into(),"error".into()],has_external_side_effects:false});
+    for manifest in &mut manifests {
+        connectors_core::expressions::allow_bindings(&manifest.kind, &mut manifest.config_schema);
+    }
     manifests
 }
