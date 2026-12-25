@@ -215,6 +215,7 @@ dependencies = [
  "connector-sdk",
  "serde_json",
  "url",
+ "workflow-files",
 ]
 
 [[package]]

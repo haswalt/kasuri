@@ -127,7 +127,27 @@ GET/HEAD can retry network failures, 408, 429 and server errors according to the
 
 Writes require `maxAttempts: 1`. A stable Idempotency-Key is sent, but support depends on the upstream API. A restart after dispatch leaves the attempt pending until its deadline and then fails it rather than sending it again. A transport failure on a write reports `outcome_unknown`: the remote service may have committed it. Cancel prevents further graph execution and ignores late results; it cannot undo an external write already in progress. Deadlines abort network I/O when the host is still running. There is no exactly-once guarantee.
 
-Request bodies and response bodies are limited to 32 KiB, within the engine's existing value/checkpoint budgets. Non-JSON text output can also reach the encoded value budget due to escaping. Large/binary streaming and artifact storage remain future work.
+Request bodies and response bodies are limited to 32 KiB, within the engine's existing value/checkpoint budgets. Non-JSON text output can also reach the encoded value budget due to escaping. Files are the exception, below; streaming larger bodies is not supported.
+
+### Body types and files
+
+`bodyType` chooses how a write sends `body`:
+
+| `bodyType` | `body` | Sent as |
+| --- | --- | --- |
+| `json` (default) | Any JSON value | `application/json` |
+| `text` | A string, or `{"$input": ...}` resolving to one; plain text typed in the editor is sent as written | `text/plain; charset=utf-8` |
+| `form` | An object of strings, numbers and booleans, or arrays of them for repeated fields | `application/x-www-form-urlencoded` |
+| `file` | One [workspace file reference](files.md), such as `{"$input":"/attachments/0"}` | The file's bytes, with its content type |
+| `multipart` | An object whose values are scalars, file references, or arrays of them | `multipart/form-data` with a generated boundary |
+
+A configured `Content-Type` header overrides the default, except for `multipart`, where it's refused because the boundary must match. Multipart bodies take up to 32 fields, 4 files and 8 MiB of files. File references are checked against the workspace's stored size and type before anything is sent. The boundary is derived from the task's idempotency key, so the same task always sends the same bytes.
+
+`"responseType": "file"` saves a successful response to the workspace's private file storage and returns a file reference as `body` instead of the bytes. It requires the optional `FILES` R2 bucket ([workspace files](files.md)) and keeps PDF, PNG, JPEG and WebP responses (detected from the bytes) of up to 4 MiB; other types fail with `invalid_response`, larger ones with `budget_exceeded`, and a missing bucket with `invalid_config`. The name comes from `Content-Disposition`, else the URL's last path segment. Each attempt stores its own object; the bucket's lifecycle rule removes unused ones. In a simulation, `simulationResponse.body` must itself be a file reference, since nothing is stored.
+
+```json
+{"type":"HTTP Request","config":{"url":"https://api.example.com/upload","method":"POST","bodyType":"multipart","body":{"reference":{"$input":"/subject"},"document":{"$input":"/attachments/0"}}}}
+```
 
 ## Filter
 

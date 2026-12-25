@@ -7,7 +7,7 @@ pub const MAX_MEDIA_ITEMS: usize = 4;
 pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_MEDIA_BYTES: u64 = 8 * 1024 * 1024;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FileReference {
     pub id: String,

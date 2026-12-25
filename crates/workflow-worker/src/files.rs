@@ -94,7 +94,24 @@ pub(crate) async fn load_media(
     workspace: &str,
     files: &[FileReference],
 ) -> std::result::Result<Vec<MediaPart>, FailureCode> {
-    if files.is_empty() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let loaded = load_bytes(env, workspace, files.iter()).await?;
+    Ok(files
+        .iter()
+        .zip(loaded)
+        .map(|(reference, bytes)| MediaPart {
+            content_type: reference.content_type.clone(),
+            base64: STANDARD.encode(bytes),
+        })
+        .collect())
+}
+/// The bytes of workspace files, checked against their references.
+pub(crate) async fn load_bytes<'a>(
+    env: &Env,
+    workspace: &str,
+    files: impl ExactSizeIterator<Item = &'a FileReference>,
+) -> std::result::Result<Vec<Vec<u8>>, FailureCode> {
+    if files.len() == 0 {
         return Ok(Vec::new());
     }
     if !valid_id(workspace) {
@@ -127,11 +144,50 @@ pub(crate) async fn load_media(
         {
             return Err(FailureCode::InvalidConfig);
         }
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        media.push(MediaPart {
-            content_type: reference.content_type.clone(),
-            base64: STANDARD.encode(bytes),
-        });
+        media.push(bytes);
     }
     Ok(media)
+}
+/// Save a downloaded file in the workspace's private storage. Only supported
+/// media types (detected from the bytes) up to [`MAX_FILE_BYTES`] are kept.
+pub(crate) async fn store_download(
+    env: &Env,
+    workspace: &str,
+    name: String,
+    bytes: Vec<u8>,
+) -> std::result::Result<FileReference, FailureCode> {
+    if !valid_id(workspace) {
+        return Err(FailureCode::InvalidConfig);
+    }
+    let bucket = env
+        .bucket("FILES")
+        .map_err(|_| FailureCode::InvalidConfig)?;
+    let content_type = detect_media(&bytes).ok_or(FailureCode::InvalidResponse)?;
+    let namespace = env
+        .durable_object("WORKSPACES")
+        .map_err(|_| FailureCode::External)?;
+    let reference = FileReference {
+        id: namespace
+            .unique_id()
+            .map_err(|_| FailureCode::External)?
+            .to_string(),
+        name,
+        content_type: content_type.into(),
+        size: bytes.len() as u64,
+    };
+    if !reference.valid() {
+        return Err(FailureCode::BudgetExceeded);
+    }
+    let saved = bucket
+        .put(key(workspace, &reference.id), bytes)
+        .http_metadata(HttpMetadata {
+            content_type: Some(reference.content_type.clone()),
+            ..Default::default()
+        })
+        .execute()
+        .await;
+    match saved {
+        Ok(Some(_)) => Ok(reference),
+        _ => Err(FailureCode::External),
+    }
 }

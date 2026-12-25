@@ -103,6 +103,18 @@ export default {async fetch(request, env){
  }
  // The upstream's clock, for load measurements (scripts/scale-check.mjs).
  if(url.pathname==='/clock')return Response.json({now:Date.now()})
+ // A small PDF download, and an upload echo that reports what arrived.
+ if(url.pathname==='/report.pdf')return new Response(new TextEncoder().encode('%PDF-1.4 fixture report'),{headers:{'Content-Type':'application/pdf','Content-Disposition':'attachment; filename="q4 report.pdf"'}})
+ if(url.pathname==='/not-media')return new Response(new Uint8Array([1,2,3,4]),{headers:{'Content-Type':'application/octet-stream'}})
+ if(url.pathname==='/upload'){
+  const type=request.headers.get('content-type')||''
+  if(type.startsWith('multipart/form-data')){
+   const form=await request.formData();const fields={}
+   for(const [name,value] of form)fields[name]=typeof value==='string'?value:{filename:value.name,type:value.type,text:await value.text()}
+   return Response.json({type:'multipart',fields})
+  }
+  return Response.json({type,text:await request.text()})
+ }
  if(url.pathname==='/item-worker'){
   const id=url.searchParams.get('id');const attempt=(itemAttempts.get(id)||0)+1;itemAttempts.set(id,attempt)
   if(id==='retry'&&attempt===1)return new Response('retry',{status:429})

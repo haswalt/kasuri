@@ -154,7 +154,16 @@ async fn prepare(
     };
     let mut authorized = spec.clone();
     authorized.headers = headers;
-    let mut outcome = request(task, &authorized, signal).await?;
+    let files = match &spec.body {
+        Some(body) => {
+            match crate::files::load_bytes(env, workspace, body.files().into_iter()).await {
+                Ok(files) => files,
+                Err(code) => return Ok(failure(code, false)),
+            }
+        }
+        None => Vec::new(),
+    };
+    let mut outcome = request(task, &authorized, files, env, workspace, signal).await?;
     if let Outcome::Complete { output, .. } = &mut outcome {
         connectors_http::redact(output, &redactions);
         if output.to_string().len() > 65_536 {
@@ -163,18 +172,41 @@ async fn prepare(
     }
     Ok(outcome)
 }
-async fn request(task: &Task, spec: &RequestSpec, signal: &AbortSignal) -> Result<Outcome> {
+async fn request(
+    task: &Task,
+    spec: &RequestSpec,
+    files: Vec<Vec<u8>>,
+    env: &Env,
+    workspace: &str,
+    signal: &AbortSignal,
+) -> Result<Outcome> {
+    use connectors_http::Body;
     let headers = Headers::new();
     for (name, value) in &spec.headers {
         headers.set(name, value)?;
     }
     headers.set("Idempotency-Key", &task.idempotency_key)?;
+    let body: Option<Vec<u8>> = match &spec.body {
+        None => None,
+        Some(Body::Text(text)) => Some(text.clone().into_bytes()),
+        Some(Body::File(_)) => files.into_iter().next(),
+        Some(Body::Multipart(parts)) => {
+            let slices: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
+            let boundary = connectors_http::boundary(&task.idempotency_key, &slices);
+            headers.set(
+                "Content-Type",
+                &format!("multipart/form-data; boundary={boundary}"),
+            )?;
+            Some(connectors_http::encode_multipart(parts, &files, &boundary))
+        }
+    };
     let mut init = RequestInit::new();
     init.with_method(Method::from(spec.method.clone()))
         .with_headers(headers)
         .with_redirect(RequestRedirect::Manual);
-    if let Some(body) = &spec.body {
-        init.with_body(Some(body.as_str().into()));
+    if let Some(body) = body {
+        let array = js_sys::Uint8Array::from(body.as_slice());
+        init.with_body(Some(array.into()));
     }
     let mut response = Fetch::Request(Request::new_with_init(&spec.url, &init)?)
         .send_with_signal(signal)
@@ -187,11 +219,17 @@ async fn request(task: &Task, spec: &RequestSpec, signal: &AbortSignal) -> Resul
             Date::now().as_millis(),
         ));
     }
+    let to_file = spec.response_type == "file";
+    let limit = if to_file {
+        workflow_files::MAX_FILE_BYTES as usize
+    } else {
+        MAX_RESPONSE_BYTES
+    };
     if response
         .headers()
         .get("Content-Length")?
         .and_then(|s| s.parse::<usize>().ok())
-        .is_some_and(|size| size > MAX_RESPONSE_BYTES)
+        .is_some_and(|size| size > limit)
     {
         return Ok(failure(FailureCode::BudgetExceeded, false));
     }
@@ -201,11 +239,23 @@ async fn request(task: &Task, spec: &RequestSpec, signal: &AbortSignal) -> Resul
         let mut stream = response.stream()?;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
-            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            if bytes.len().saturating_add(chunk.len()) > limit {
                 return Ok(failure(FailureCode::BudgetExceeded, false));
             }
             bytes.extend(chunk);
         }
+    }
+    if to_file && spec.method != "HEAD" && status != 204 && !bytes.is_empty() {
+        let name = connectors_http::download_name(
+            response.headers().get("Content-Disposition")?.as_deref(),
+            &spec.url,
+        );
+        return Ok(
+            match crate::files::store_download(env, workspace, name, bytes).await {
+                Ok(file) => connectors_http::file_response(status, content_type.as_deref(), &file),
+                Err(code) => failure(code, false),
+            },
+        );
     }
     Ok(connectors_http::response(
         task,

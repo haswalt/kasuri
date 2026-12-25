@@ -9,3 +9,4 @@ serde_json.workspace = true
 connector-sdk.workspace = true
 url = "2"
 base64 = "0.23"
+workflow-files = { path = "../workflow-files" }
