@@ -249,7 +249,10 @@ Added a shared bounded Rust expression evaluator with typed output fields, arith
 
 Next infrastructure priority is third-party platform authentication as specified above; data schema/index administration and runtime sandbox feasibility remain outstanding.
 
-### Shared expression bindings across connector inputs (required follow-up)
+### Shared expression bindings across connector inputs (completed)
+
+Explicit `{"$expr": …}` values now work in HTTP bodies/queries, Respond to Webhook status/headers/body, IF and Switch condition operands and a new Execute Workflow `input` setting. The engine evaluates them at dispatch with the shared evaluator and context (input, trigger, run/workflow metadata, graph ancestors), pins the results on the task and clears the context, so connectors receive literals and restarts reuse values. Publication rejects markers in other settings, beside other keys or referencing non-ancestors; connector schemas advertise them for MCP discovery. The editor offers an Expression source for HTTP query values and IF/Switch operands. [Example 41](../examples/workflows/41-order-summary-expressions.json) covers the order-processing response. An optional response contract remains a possible follow-up; Validate Schema → IF → Respond covers it today. Original requirement:
+
 
 The Expressions node already assembles typed values from trigger input and graph-ancestor outputs, so response construction does not require artificial Merge nodes. Extend the same bounded Rust evaluator/context model to explicit dynamic input bindings for HTTP bodies/queries, webhook response bodies, condition operands and child-workflow inputs. Do not implement connector-specific interpolation engines or implicit evaluation of arbitrary strings/literal objects. Preserve JSON types, stable node IDs, dependency checks, restart-pinned values, simulation behavior and bounded work. Specify trigger/current item/prior output/workflow metadata scopes; skipped/failed values require explicit defaults or error handling. Only graph ancestors are eligible, never unrelated parallel completion order. Exclude credential stores and private host/authentication metadata; expression access does not itself redact sensitive business data already present in an allowed upstream output.
 

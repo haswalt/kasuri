@@ -200,6 +200,21 @@ impl std::fmt::Debug for SizeCache {
 }
 
 impl Run {
+    /// A dispatched task carries its node unchanged, except that settings holding
+    /// expressions carry their resolved values instead.
+    fn dispatched_as(node: &workflow_schema::Node, dispatched: &workflow_schema::Node) -> bool {
+        if !workflow_expressions::has_config_bindings(&node.kind, &node.config) {
+            return dispatched == node;
+        }
+        let mut expected = node.clone();
+        for key in workflow_expressions::binding_keys(&node.kind) {
+            match dispatched.config.get(*key) {
+                Some(value) => expected.config.insert((*key).to_string(), value.clone()),
+                None => expected.config.remove(*key),
+            };
+        }
+        *dispatched == expected
+    }
     /// Only graph ancestors are visible, including skipped ancestors as missing values.
     fn expression_context(&self, node: &workflow_schema::Node) -> Value {
         let mut ancestors = std::collections::BTreeSet::new();
@@ -244,6 +259,14 @@ impl Run {
         }
         references(
             &json!({"fields":node.input_bindings}),
+            &mut ids,
+            &mut trigger,
+        );
+        references(
+            &Value::Array(workflow_expressions::config_expressions(
+                &node.kind,
+                &node.config,
+            )),
             &mut ids,
             &mut trigger,
         );
@@ -436,7 +459,7 @@ impl Run {
                 .ok_or_else(|| error("Checkpoint is missing a node"))?;
             let attempts = match state {
                 NodeState::Running { task } => {
-                    if task.node != *node
+                    if !Self::dispatched_as(node, &task.node)
                         || task.id != run.task_id(&node.id, task.attempt)
                         || task.idempotency_key != run.effect_key(&node.id)
                         || task.deadline_ms <= run.started_at_ms
@@ -714,6 +737,8 @@ impl Run {
                     Value::Object(active.into_iter().collect())
                 };
                 check_value(&input)?;
+                let config_bindings =
+                    workflow_expressions::has_config_bindings(&node.kind, &node.config);
                 let mut task = Task {
                     id: self.task_id(&node.id, attempt),
                     idempotency_key: self.effect_key(&node.id),
@@ -721,6 +746,7 @@ impl Run {
                     input,
                     context: if matches!(node.kind.as_str(), "Expressions" | "Sentry")
                         || !node.input_bindings.is_empty()
+                        || config_bindings
                     {
                         self.expression_context(node)
                     } else {
@@ -738,7 +764,36 @@ impl Run {
                             // connector evaluates its own config against the context, so
                             // other connectors must not receive or persist ancestor
                             // outputs or the trigger payload.
-                            if node.kind != "Expressions" {
+                            if node.kind != "Expressions" && !config_bindings {
+                                task.context = Value::Null;
+                            }
+                        }
+                        Err(code) => {
+                            self.nodes
+                                .insert(node.id.clone(), NodeState::Running { task: task.clone() });
+                            self.apply(
+                                &task.id,
+                                Outcome::Failed {
+                                    failure: Failure::permanent(code),
+                                },
+                                now_ms,
+                            )?;
+                            return self.advance(now_ms, parallel);
+                        }
+                    }
+                }
+                if config_bindings {
+                    // Evaluated against the (possibly assembled) input, then pinned: a
+                    // retry or restart reuses these values rather than re-reading outputs.
+                    let resolved = workflow_expressions::resolve_config(&task).and_then(|c| {
+                        check_value(&Value::Object(c.clone()))
+                            .map(|_| c)
+                            .map_err(|_| FailureCode::BudgetExceeded)
+                    });
+                    match resolved {
+                        Ok(config) => {
+                            task.node.config = config;
+                            if node.kind != "Expressions" && node.kind != "Sentry" {
                                 task.context = Value::Null;
                             }
                         }

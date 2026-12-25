@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react'
+import { useContext, useEffect, useId, useState } from 'react'
 import type { Json } from '../../../../packages/contracts/src/index'
 import { Button } from '../design/ui'
 import { styles } from '../design/styles'
@@ -9,6 +9,7 @@ import {
   workspaceHeaderValue, type HttpFieldKind
 } from '../lib/http-fields'
 import { FieldPicker } from './FieldPicker'
+import { BoundValue, ExpressionScope, isBinding, newBinding } from './ExpressionBuilder'
 
 const headerNames = ['Accept', 'Authorization', 'Content-Type', 'Api-Key', 'X-Api-Key', 'X-Request-Id']
 
@@ -58,6 +59,7 @@ function QueryValue({ value, name, hints, onChange }: {
   value: Json; name: string; hints: InputHints; onChange: (value: Json) => void
 }) {
   const query = httpQueryValue(value)
+  const expressions = useContext(ExpressionScope) !== null
   const [numberDraft, setNumberDraft] = useState<string | null>(null)
   return <>
     <label>Value source
@@ -65,6 +67,7 @@ function QueryValue({ value, name, hints, onChange }: {
         setNumberDraft(null)
         switch (event.target.value) {
           case 'input': return onChange({ $input: '' })
+          case 'expression': return onChange(newBinding())
           case 'number': return onChange(0)
           case 'boolean': return onChange(true)
           case 'null': return onChange(null)
@@ -77,8 +80,12 @@ function QueryValue({ value, name, hints, onChange }: {
         <option value="boolean">Boolean</option>
         <option value="null">Null</option>
         <option value="input">Incoming field</option>
+        {(expressions || query.source === 'expression') && <option value="expression">Expression</option>}
       </select>
     </label>
+    {query.source === 'expression' && isBinding(value) && (expressions
+      ? <BoundValue label={`${name} expression`} value={value} onChange={onChange} />
+      : <p role="alert">Expressions aren't available here.</p>)}
     {query.source === 'input' && <FieldPicker label="Incoming field" searchable value={query.pointer || '$'}
       choices={fieldChoices(hints)} onChange={field => onChange({ $input: fieldPointer(field) })} />}
     {query.source === 'text' && <label>Value

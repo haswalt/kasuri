@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { createContext, useContext, useState } from 'react'
 import type { Json, Workflow } from '../../../../packages/contracts/src/index'
 import { Button } from '../design/ui'
 import { styles } from '../design/styles'
@@ -38,4 +38,14 @@ export function ExpressionBuilder({config,workflow,nodeId,hints,nodeHints,trigge
  return <section className={styles.conditionBuilder} aria-label="Expression output fields"><p>Build an output object one field at a time. For example, add <code>total</code>, choose Multiply, and select price and quantity as the two input fields.</p>
  <a href="https://github.com/haswalt/kasuri/blob/develop/docs/expressions.md" target="_blank" rel="noreferrer">Expression operations and examples</a>
  {entries.map(([key,value])=><fieldset key={key} className={styles.conditionRow}><legend>Output: {key}</legend><Expression value={value} onChange={v=>onChange({fields:{...fields,[key]:v}})} hints={hints} upstream={upstream} nodeHints={nodeHints} triggerHints={triggerHints}/><Button visual="ghost" onClick={()=>onChange({fields:Object.fromEntries(entries.filter(([k])=>k!==key))})}>Remove {key}</Button></fieldset>)}<label>New output field<input value={name} placeholder="e.g. total" maxLength={128} onChange={e=>setName(e.target.value)}/></label><Button disabled={!name.trim()||Object.hasOwn(fields,name.trim())||entries.length>=32} onClick={()=>{onChange({fields:{...fields,[name.trim()]:defaultExpression('input')}});setName('')}}>Add output field</Button><p>Fields keep their JSON types. Missing values fail unless handled with Exists or First non-null value. Only upstream outputs are available.</p></section>
+}
+
+type Scope={workflow:Workflow;nodeId:string;hints:InputHints;nodeHints:(id:string)=>InputHints;triggerHints:InputHints}
+/** Set around settings whose values may be {"$expr": …}; editors offer an Expression source only inside it. */
+export const ExpressionScope=createContext<Scope|null>(null)
+export const isBinding=(v:Json|undefined):v is {$expr:Json}=>!!v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).length===1&&'$expr' in v
+export const newBinding=():Json=>({$expr:defaultExpression('input')})
+export function BoundValue({value,onChange,label}:{value:{$expr:Json};onChange:(v:Json)=>void;label?:string}){
+ const scope=useContext(ExpressionScope);if(!scope)return null
+ return <Expression value={value.$expr} onChange={v=>onChange({$expr:v})} hints={scope.hints} upstream={upstreamNodes(scope.workflow,scope.nodeId)} nodeHints={scope.nodeHints} triggerHints={scope.triggerHints} label={label}/>
 }

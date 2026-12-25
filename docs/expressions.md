@@ -70,7 +70,37 @@ By-key values must be text, numbers or booleans and use their typed JSON represe
 
 All three import and simulate with `{}` and no credentials or configuration. The runtime suite also exercises real runs, a restart between source and expression, fallback routing, skipped-node defaults, invalid reference rejection and MCP simulation.
 
+## Expressions in connector settings
+
+Some settings take an expression in place of a fixed value: write `{"$expr": <expression>}` where the value would go. The engine evaluates it just before the node runs, with the same operations, references and limits as an Expressions field, and the connector receives the result as if it had been typed in. No Expressions node is needed in between.
+
+| Node | Settings |
+| --- | --- |
+| HTTP Request | `body`, `query` |
+| Respond to Webhook | `status`, `headers`, `body` |
+| IF / Condition | condition operands (`value`) |
+| Switch / Router | condition operands in each rule |
+| Execute Workflow | `input`, the child's input (replaces `inputPointer`) |
+
+```json
+{"type":"HTTP Request","config":{"url":"https://api.example.com/orders","method":"POST","body":{
+  "orderId":{"$expr":{"op":"trigger","path":"/orderId"}},
+  "total":{"$expr":{"op":"multiply","args":[{"op":"node","nodeId":"order","path":"/price"},{"op":"node","nodeId":"order","path":"/quantity"}]}},
+  "source":"kasuri"
+}}}
+```
+
+- **Explicit only.** A value is evaluated only when it's an object whose single key is `$expr`. Other strings and objects are sent as written, and `{{ … }}` text isn't interpolated. A `$expr` key beside other keys, or a marker in any other setting, is refused when you publish. URLs, headers on outgoing requests and authentication stay literal, so egress checks and secrets can't be steered by data.
+- **Typed.** Results keep their JSON types. In a condition, omit `valueType` to compare with the expression's value as it is, or keep it to require that type when the node runs.
+- **Same scope.** References may read the node's input, the trigger, run and workflow metadata, and graph ancestors only. Workspace secrets and connection details are never in scope.
+- **Missing values fail.** A missing result fails the node with `missing_input` through its error port; use `coalesce` or `exists` for defaults. Values are bounded like Expressions output: at most 32 `$expr` values per node and 64 KiB in total.
+- **Pinned.** Results are saved with the dispatched task, so a retry or restart sends the same values. Simulations evaluate them the same way.
+
+The editor offers **Expression** as a value source for HTTP query parameters and for IF and Switch condition values. In JSON settings, such as an HTTP or response body, write the marker directly. [Example 41](../examples/workflows/41-order-summary-expressions.json) quotes shipping and replies with an order summary this way.
+
 ## Building a response from several earlier nodes
+
+Response bodies can now read earlier nodes directly with `{"$expr": …}` values (above). The pattern below remains valid and suits responses that reuse a computed object.
 
 Place Expressions immediately before Respond to Webhook. Each output field may reference a different graph ancestor or the original trigger input. The response node can then send the assembled object using its existing whole-input body reference. This is available now; placing Merge nodes between otherwise sequential steps is unnecessary.
 

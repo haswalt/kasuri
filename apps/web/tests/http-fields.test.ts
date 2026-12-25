@@ -39,3 +39,8 @@ test('rejects header injection and case-insensitive duplicates while allowing ca
   assert.equal(httpFieldNameError('headers', fields, 'authorization', 'Authorization'), '')
   assert.equal(httpFieldNameError('query', { Page: 1 }, 'page'), '')
 })
+
+test('query values recognise expression bindings', () => {
+  assert.deepEqual(httpQueryValue({ $expr: { op: 'trigger', path: '/q' } }), { source: 'expression' })
+  assert.deepEqual(httpQueryValue({ $expr: 1, other: 2 }), { source: 'unsupported' })
+})

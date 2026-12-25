@@ -387,3 +387,218 @@ pub fn number_cmp(a: &serde_json::Number, b: &serde_json::Number) -> std::cmp::O
         .partial_cmp(&b.as_f64().unwrap())
         .unwrap()
 }
+
+/// Settings, per node type, where an explicit `{"$expr": <expression>}` value may appear.
+/// The engine evaluates these at dispatch and pins the result on the task, so connectors
+/// only ever see literal values. Everywhere else a marker is rejected rather than sent on
+/// as text.
+pub fn binding_keys(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "HTTP Request" => &["body", "query"],
+        "Respond to Webhook" => &["status", "headers", "body"],
+        "IF / Condition" => &["conditions"],
+        "Switch / Router" => &["rules"],
+        "Execute Workflow" => &["input"],
+        _ => &[],
+    }
+}
+const MARKER: &str = "$expr";
+fn marker(value: &Value) -> Option<&Value> {
+    value
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get(MARKER))
+}
+fn has_marker(value: &Value) -> bool {
+    match value {
+        Value::Object(o) => o.contains_key(MARKER) || o.values().any(has_marker),
+        Value::Array(items) => items.iter().any(has_marker),
+        _ => false,
+    }
+}
+/// Editors may store an allowed setting as JSON text; markers inside it count when the
+/// text parses. Text that doesn't parse, or holds no marker, stays as written.
+fn structured(value: &Value) -> Option<Value> {
+    // Checked on every dispatch: only text that could hold a marker is parsed.
+    let text = value.as_str().filter(|t| t.contains(MARKER))?;
+    serde_json::from_str::<Value>(text).ok().filter(has_marker)
+}
+fn collect<'a>(value: &'a Value, found: &mut Vec<&'a Value>) -> Result<(), FailureCode> {
+    if let Some(expr) = marker(value) {
+        found.push(expr);
+        return Ok(());
+    }
+    match value {
+        // A `$expr` key beside others is a mistake, not a literal.
+        Value::Object(o) if o.contains_key(MARKER) => bad(),
+        Value::Object(o) => o.values().try_for_each(|v| collect(v, found)),
+        Value::Array(items) => items.iter().try_for_each(|v| collect(v, found)),
+        _ => Ok(()),
+    }
+}
+/// Validate a node's config expressions and return the node IDs they reference.
+/// Bindings share one budget: 32 markers and the evaluator's node, depth and byte limits.
+pub fn validate_config(
+    kind: &str,
+    config: &Map<String, Value>,
+) -> Result<BTreeSet<String>, FailureCode> {
+    let allowed = binding_keys(kind);
+    let parsed: Vec<(bool, Value)> = config
+        .iter()
+        .map(|(key, value)| {
+            let allowed = allowed.contains(&key.as_str());
+            match structured(value).filter(|_| allowed) {
+                Some(parsed) => (allowed, parsed),
+                None => (allowed, value.clone()),
+            }
+        })
+        .collect();
+    let mut found = Vec::new();
+    for (allowed, value) in &parsed {
+        if !allowed {
+            if has_marker(value) {
+                return bad();
+            }
+            continue;
+        }
+        collect(value, &mut found)?;
+    }
+    if found.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let fields: Map<String, Value> = found
+        .into_iter()
+        .enumerate()
+        .map(|(i, expr)| (i.to_string(), expr.clone()))
+        .collect();
+    validate_fields(&fields)
+}
+/// True when a node's config holds any expression binding.
+pub fn has_config_bindings(kind: &str, config: &Map<String, Value>) -> bool {
+    binding_keys(kind).iter().any(|key| {
+        config
+            .get(*key)
+            .is_some_and(|v| has_marker(v) || structured(v).is_some())
+    })
+}
+/// The expressions in a node's allowed settings, for finding the context they need.
+pub fn config_expressions(kind: &str, config: &Map<String, Value>) -> Vec<Value> {
+    let mut found = Vec::new();
+    for key in binding_keys(kind) {
+        let Some(value) = config.get(*key) else {
+            continue;
+        };
+        let value = structured(value).unwrap_or_else(|| value.clone());
+        let mut exprs = Vec::new();
+        if collect(&value, &mut exprs).is_ok() {
+            found.extend(exprs.into_iter().cloned());
+        }
+    }
+    found
+}
+fn substitute(value: &Value, task: &Task) -> Result<Value, FailureCode> {
+    if let Some(expr) = marker(value) {
+        return bounded(required(eval(expr, task)?)?);
+    }
+    Ok(match value {
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, v)| Ok((k.clone(), substitute(v, task)?)))
+                .collect::<Result<_, FailureCode>>()?,
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| substitute(v, task))
+                .collect::<Result<_, _>>()?,
+        ),
+        v => v.clone(),
+    })
+}
+/// Replace every binding in the task's config with its value. The task's context must
+/// hold the referenced outputs. A missing value fails with `missing_input`, like an
+/// Expressions field, so the node's error port handles it.
+pub fn resolve_config(task: &Task) -> Result<Map<String, Value>, FailureCode> {
+    let node = &task.node;
+    validate_config(&node.kind, &node.config)?;
+    let mut config = node.config.clone();
+    for key in binding_keys(&node.kind) {
+        let Some(value) = config.get(*key) else {
+            continue;
+        };
+        let value = structured(value).unwrap_or_else(|| value.clone());
+        if has_marker(&value) {
+            config.insert((*key).to_string(), substitute(&value, task)?);
+        }
+    }
+    if serde_json::to_vec(&config).map_or(true, |v| v.len() > MAX_BYTES) {
+        return Err(FailureCode::BudgetExceeded);
+    }
+    Ok(config)
+}
+/// Let a connector's config schema accept `{"$expr": <expression>}` wherever a value may
+/// appear under the node type's expression settings, so schema checks and discovery
+/// describe what the engine resolves. Alternatives (`oneOf` branches) aren't wrapped
+/// themselves, so a marker never matches two branches.
+pub fn allow_bindings(kind: &str, config_schema: &mut Value) {
+    let keys = binding_keys(kind);
+    if keys.is_empty() {
+        return;
+    }
+    fn wrap(schema: &Value) -> Value {
+        json!({"anyOf":[inner(schema),{"$ref":"#/$defs/binding"}]})
+    }
+    fn inner(schema: &Value) -> Value {
+        let Some(o) = schema.as_object() else {
+            return schema.clone();
+        };
+        let mut o = o.clone();
+        if let Some(Value::Object(props)) = o.get_mut("properties") {
+            for v in props.values_mut() {
+                *v = wrap(v);
+            }
+        }
+        for key in ["additionalProperties", "items"] {
+            if let Some(v) = o.get_mut(key).filter(|v| v.is_object()) {
+                *v = wrap(v);
+            }
+        }
+        for key in ["oneOf", "anyOf", "allOf"] {
+            if let Some(Value::Array(branches)) = o.get_mut(key) {
+                for b in branches {
+                    *b = inner(b);
+                }
+            }
+        }
+        Value::Object(o)
+    }
+    let Some(props) = config_schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    for key in keys {
+        if let Some(v) = props.get_mut(*key) {
+            *v = wrap(v);
+        }
+    }
+    let defs = config_schema
+        .as_object_mut()
+        .unwrap()
+        .entry("$defs")
+        .or_insert_with(|| json!({}));
+    let expressions = schema();
+    for (name, def) in expressions["$defs"].as_object().unwrap() {
+        assert!(
+            defs.get(name).is_none(),
+            "connector schema already defines {name}"
+        );
+        defs[name] = def.clone();
+    }
+    defs["binding"] = json!({
+        "type":"object","properties":{MARKER:{"$ref":"#/$defs/expression"}},
+        "required":[MARKER],"additionalProperties":false,
+        "description":"Evaluated by the engine before the node runs; references graph ancestors, the trigger and run metadata."
+    });
+}

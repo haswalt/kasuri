@@ -288,3 +288,53 @@ fn cached_run_identity_tracks_checkpoints_and_backfills_legacy_records() {
     assert_run_cache_consistent(&ws);
     assert!(ws.runs.iter().any(|r| r.matches_id("parent-run")));
 }
+#[test]
+fn child_input_can_be_built_from_expressions() {
+    let mut ws = Workspace::default();
+    // The child returns its input, so the parent's output shows what it was sent.
+    let mut echo = child(0);
+    echo["nodes"][2]["config"]["mapping"] =
+        json!({"answer":{"$input":"/order"},"customer":{"$input":"/customer"}});
+    save(&mut ws, &echo);
+    publish(&mut ws, "child");
+    let mut doc = parent("await");
+    doc["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, json!({"id":"lookup","type":"Map / Transform","label":"Lookup","config":{"mapping":{"name":"Ada"}}}));
+    doc["edges"] = json!([{"id":"a","source":"start","target":"lookup"},{"id":"b","source":"lookup","target":"invoke"}]);
+    doc["nodes"][2]["config"]["input"] = json!({
+        "order":{"$expr":{"op":"trigger","path":"/order"}},
+        "customer":{"$expr":{"op":"node","nodeId":"lookup","path":"/name"}}
+    });
+    save(&mut ws, &doc);
+    ws.handle(
+        "POST",
+        "/api/runs",
+        &serde_json::to_vec(&json!({"workflowId":"parent","mode":"run","input":{"order":7}}))
+            .unwrap(),
+        0,
+        "parent-run",
+    )
+    .unwrap();
+    ws.alarm(1).unwrap();
+    ws.alarm(2).unwrap();
+    let run = get(&mut ws, "parent-run");
+    assert_eq!(run["status"], "succeeded", "{run}");
+    assert_eq!(
+        run["nodes"][2]["output"]["output"],
+        json!({"answer":7,"customer":"Ada"})
+    );
+    // `input` replaces inputPointer; both together are ambiguous.
+    doc["nodes"][2]["config"]["inputPointer"] = json!("/order");
+    let refused = ws.handle(
+        "PUT",
+        "/api/workflows/parent",
+        &serde_json::to_vec(&doc).unwrap(),
+        0,
+        "",
+    );
+    let refused =
+        refused.and_then(|_| ws.handle("POST", "/api/workflows/parent/publish", b"", 0, ""));
+    assert!(refused.is_err());
+}

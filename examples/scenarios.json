@@ -661,5 +661,26 @@
         "error": "Example rejection"
       }
     }
+  },
+  {
+    "file": "workflows/41-order-summary-expressions.json",
+    "outputs": {},
+    "statuses": {
+      "split": "skipped"
+    },
+    "response": {
+      "status": 200,
+      "body": {
+        "orderId": "ORD-1001",
+        "total": 3750,
+        "currency": "GBP",
+        "fulfilment": "ready",
+        "shipping": {
+          "carrier": "Parcelwise",
+          "maxUnits": 10,
+          "days": 2
+        }
+      }
+    }
   }
 ]

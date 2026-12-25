@@ -129,6 +129,8 @@ Writes require `maxAttempts: 1`. A stable Idempotency-Key is sent, but support d
 
 Request bodies and response bodies are limited to 32 KiB, within the engine's existing value/checkpoint budgets. Non-JSON text output can also reach the encoded value budget due to escaping. Files are the exception, below; streaming larger bodies is not supported.
 
+`body` and `query` values can also be `{"$expr": …}` expressions that read the trigger and earlier steps; see [expressions in connector settings](expressions.md#expressions-in-connector-settings).
+
 ### Body types and files
 
 `bodyType` chooses how a write sends `body`:
