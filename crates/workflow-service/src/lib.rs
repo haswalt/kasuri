@@ -463,6 +463,7 @@ impl RunRecord {
                                 | connectors_clairic::KIND
                                 | connectors_mcp_client::KIND
                                 | connectors_sentry::KIND
+                                | connectors_ai_agent::KIND
                                 | connectors_email::SEND
                         ) && self.mode != Mode::Simulation)
                     {
@@ -554,6 +555,8 @@ impl RunRecord {
                         connectors_mcp_client::simulate(&task)
                     } else if task.node.kind == connectors_sentry::KIND {
                         connectors_sentry::simulate(&task)
+                    } else if task.node.kind == connectors_ai_agent::KIND {
+                        connectors_ai_agent::simulate(&task)
                     } else if task.node.kind == connectors_email::SEND {
                         connectors_email::simulate(&task)
                     } else if task.node.kind == connectors_email::TRIGGER {
@@ -1225,6 +1228,35 @@ impl Workspace {
                         return Err(error(
                             400,
                             "Sentry requires one attempt to avoid repeating a report",
+                        ));
+                    }
+                }
+                if node.kind == connectors_ai_agent::KIND {
+                    connectors_ai_agent::validate(&node.config).map_err(|failure| {
+                        let Some(detail) = failure.detail else {
+                            return error(400, "Invalid AI Agent configuration");
+                        };
+                        let mut result = error(400, &detail.message);
+                        result.diagnostics.push(
+                            workflow_schema::Diagnostic::new(
+                                "INVALID_CONNECTOR_CONFIG",
+                                format!("/nodes/{node_index}/config{}", detail.path),
+                                detail.message,
+                            )
+                            .node(&node.id, &node.kind),
+                        );
+                        result
+                    })?;
+                    if node
+                        .config
+                        .get("tools")
+                        .and_then(Value::as_array)
+                        .is_some_and(|t| !t.is_empty())
+                        && node.retry.max_attempts != 1
+                    {
+                        return Err(error(
+                            400,
+                            "AI Agent with tools requires one attempt to avoid repeating tool calls",
                         ));
                     }
                 }
@@ -2388,6 +2420,7 @@ pub fn manifests() -> Vec<connector_sdk::NodeManifest> {
     manifests.push(connectors_clairic::manifest());
     manifests.push(connectors_mcp_client::manifest());
     manifests.push(connectors_sentry::manifest());
+    manifests.push(connectors_ai_agent::manifest());
     manifests.extend(connectors_email::manifests());
     manifests.extend(connectors_data::manifests());
     manifests.push(connector_sdk::NodeManifest{kind:"Respond to Webhook".into(),version:1,config_schema:json!({"type":"object","properties":{"status":{"oneOf":[{"type":"integer","minimum":200,"maximum":599},{"type":"string","description":"Numeric status or JSON-encoded $input reference"},{"type":"object","properties":{"$input":{"type":"string"}},"required":["$input"],"additionalProperties":false}],"default":200},"responseType":{"enum":["json","text"]},"headers":{"oneOf":[{"type":"object"},{"type":"string","description":"JSON-encoded response headers"}]},"body":{}},"additionalProperties":false}),output_ports:vec!["success".into(),"error".into()],has_external_side_effects:true});

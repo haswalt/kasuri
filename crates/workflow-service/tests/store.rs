@@ -570,6 +570,7 @@ fn every_published_example_runs_through_the_store<S: TestStore>() {
                         | connectors_clairic::KIND
                         | connectors_mcp_client::KIND
                         | connectors_sentry::KIND
+                        | connectors_ai_agent::KIND
                         | connectors_email::SEND
                 )
             )

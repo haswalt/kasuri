@@ -38,16 +38,16 @@ struct AccessServiceToken {
     client_secret_binding: String,
 }
 
-enum Credentials<'a> {
+enum Credentials {
     Anonymous,
-    Bearer(&'a str),
+    Bearer(String),
     CloudflareAccess {
         client_id: String,
         client_secret: String,
     },
 }
 
-impl Credentials<'_> {
+impl Credentials {
     fn apply(&self, headers: &Headers) -> ClientResult<()> {
         let set = |name, value| {
             headers
@@ -70,7 +70,7 @@ impl Credentials<'_> {
     fn redactions(&self) -> Vec<String> {
         match self {
             Self::Anonymous => Vec::new(),
-            Self::Bearer(token) => vec![(*token).to_owned()],
+            Self::Bearer(token) => vec![token.clone()],
             Self::CloudflareAccess {
                 client_id,
                 client_secret,
@@ -117,7 +117,7 @@ impl Profile {
         }
     }
 
-    fn credentials(&self, env: &Env) -> ClientResult<Credentials<'_>> {
+    fn credentials(&self, env: &Env) -> ClientResult<Credentials> {
         let read_secret = |name: &str| {
             if !protocol::valid_alias(name)
                 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -135,7 +135,9 @@ impl Profile {
         };
         match (&self.bearer_token, &self.access_service_token) {
             (None, None) => Ok(Credentials::Anonymous),
-            (Some(token), None) if valid_credential(token) => Ok(Credentials::Bearer(token)),
+            (Some(token), None) if valid_credential(token) => {
+                Ok(Credentials::Bearer(token.clone()))
+            }
             (None, Some(token)) if token.client_id_binding != token.client_secret_binding => {
                 Ok(Credentials::CloudflareAccess {
                     client_id: read_secret(&token.client_id_binding)?,
@@ -180,7 +182,7 @@ pub(crate) fn list_connections(env: &Env, workspace: &str) -> Result<Response> {
 
 struct Session<'a> {
     url: Url,
-    credentials: Credentials<'a>,
+    credentials: Credentials,
     version: Option<String>,
     id: Option<String>,
     signal: &'a AbortSignal,
@@ -451,18 +453,7 @@ pub(crate) async fn execute(task: &Task, env: &Env, workspace: &str) -> Outcome 
     let signal = controller.signal();
     let call_dispatched = Cell::new(false);
     let run = Box::pin(async {
-        let variable = |key| {
-            env.var(key)
-                .map(|value| value.to_string())
-                .unwrap_or_default()
-        };
-        if !connectors_http::allowed_url(&url, &variable("HTTP_ALLOWED_HOSTS"))
-            || (!connectors_http::private_url_opt_in(&url, &variable("HTTP_PRIVATE_HOSTS"))
-                && (!connectors_http::public_url_destination(&url)
-                    || !crate::http::public_dns(&url, &signal)
-                        .await
-                        .unwrap_or(false)))
-        {
+        if !egress_allowed(env, &url, &signal).await {
             return Err(FailureCode::EgressDenied);
         }
         let mut session = Session {
@@ -502,4 +493,96 @@ pub(crate) async fn execute(task: &Task, env: &Env, workspace: &str) -> Outcome 
     };
     controller.abort();
     outcome
+}
+
+async fn egress_allowed(env: &Env, url: &Url, signal: &AbortSignal) -> bool {
+    let variable = |key| {
+        env.var(key)
+            .map(|value| value.to_string())
+            .unwrap_or_default()
+    };
+    connectors_http::allowed_url(url, &variable("HTTP_ALLOWED_HOSTS"))
+        && (connectors_http::private_url_opt_in(url, &variable("HTTP_PRIVATE_HOSTS"))
+            || (connectors_http::public_url_destination(url)
+                && crate::http::public_dns(url, signal).await.unwrap_or(false)))
+}
+
+/// An open session to one approved connection, for the AI Agent's tool calls. Only tools
+/// that are both approved on the connection and chosen on the node can be described or
+/// called.
+pub(crate) struct Connection<'a> {
+    session: Session<'a>,
+    tools: BTreeSet<String>,
+    next_id: u32,
+}
+
+impl<'a> Connection<'a> {
+    pub(crate) async fn open(
+        env: &Env,
+        workspace: &str,
+        alias: &str,
+        tools: BTreeSet<String>,
+        signal: &'a AbortSignal,
+    ) -> ClientResult<Connection<'a>> {
+        let mut profiles = profiles(env)?;
+        let profile = profiles.remove(alias).ok_or(FailureCode::MissingInput)?;
+        if !profile.workspace_ids.contains(workspace) || !tools.is_subset(&profile.allowed_tools) {
+            return Err(FailureCode::EgressDenied);
+        }
+        if !profile.valid_tools() {
+            return Err(FailureCode::InvalidConfig);
+        }
+        let credentials = profile.credentials(env)?;
+        let url = profile.url()?;
+        if !egress_allowed(env, &url, signal).await {
+            return Err(FailureCode::EgressDenied);
+        }
+        let mut session = Session {
+            url,
+            credentials,
+            version: None,
+            id: None,
+            signal,
+        };
+        session.connect().await?;
+        Ok(Connection {
+            session,
+            tools,
+            next_id: 2,
+        })
+    }
+
+    fn id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// The chosen tools' contracts, as `tools/list` describes them.
+    pub(crate) async fn describe(&mut self) -> ClientResult<Vec<Value>> {
+        let result = self.session.discover(&self.tools).await?;
+        self.next_id += MAX_LIST_PAGES;
+        Ok(result["tools"].as_array().cloned().unwrap_or_default())
+    }
+
+    pub(crate) async fn call(&mut self, tool: &str, arguments: Value) -> ClientResult<Value> {
+        if !self.tools.contains(tool) {
+            return Err(FailureCode::EgressDenied);
+        }
+        let id = self.id();
+        let result = self
+            .session
+            .request(id, "tools/call", json!({"name":tool,"arguments":arguments}))
+            .await?;
+        let mut result = protocol::call_result(tool, result)?;
+        let mut secrets = self.session.credentials.redactions();
+        secrets.extend(self.session.id.clone());
+        secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        redact(&mut result, &secrets);
+        Ok(result)
+    }
+
+    pub(crate) async fn close(&self, deadline: u64) {
+        self.session.close(deadline).await;
+    }
 }

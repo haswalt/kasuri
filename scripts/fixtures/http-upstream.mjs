@@ -70,6 +70,33 @@ async function mcp(request, portal = false) {
   }})
   return new Response(stream,{headers:{'Content-Type':'text/event-stream; charset=utf-8'}})
 }
+// A stand-in for AI Gateway's OpenAI-compatible endpoint.
+async function aiGateway(request) {
+  if (request.headers.get('Authorization') !== 'Bearer fixture-ai-token' ||
+      request.headers.get('cf-aig-gateway-id') !== 'kasuri') return new Response(null,{status:401})
+  const body = await request.json()
+  const usage = {prompt_tokens:10,completion_tokens:5}
+  const answer = content => Response.json({id:'cmpl',object:'chat.completion',model:body.model,
+    choices:[{index:0,message:{role:'assistant',content},finish_reason:'stop'}],usage})
+  const call = name => Response.json({id:'cmpl',object:'chat.completion',model:body.model,
+    choices:[{index:0,message:{role:'assistant',content:null,tool_calls:[{id:'call_'+body.messages.length,type:'function',
+      function:{name,arguments:JSON.stringify({date:'2027-06-12'})}}]},finish_reason:'tool_calls'}],usage})
+  if (body.model === 'fixture/fail') return new Response(null,{status:503})
+  if (body.model === 'fixture/rogue') return call('delete_everything')
+  const results = body.messages.filter(m => m.role === 'tool')
+  if (results.some(m => m.content.includes('fixture-mcp-token'))) return new Response('Secret reached the model',{status:400})
+  if (body.tools?.length && (body.model === 'fixture/loop' || !results.length)) {
+    return call(body.tools[0].function.name)
+  }
+  if (results.length) {
+    const available = JSON.parse(results[0].content).structuredContent?.available === true
+    if (body.response_format?.type !== 'json_schema') return new Response(null,{status:400})
+    return answer('```json\n'+JSON.stringify({reply:available?'12 June 2027 is free.':'Sorry, that date is taken.',available,needsReview:false})+'\n```')
+  }
+  const user = body.messages.find(m => m.role === 'user').content
+  const system = body.messages.find(m => m.role === 'system')?.content ?? ''
+  return answer(`${system ? system + ' ' : ''}Hello ${user}`)
+}
 export default {async fetch(request, env){
  const url=new URL(request.url)
  if (url.hostname === 'test-team.cloudflareaccess.com' && url.pathname === '/cdn-cgi/access/certs') {
@@ -81,6 +108,7 @@ export default {async fetch(request, env){
   const data=name==='private-dns.example'?'127.0.0.1':name==='mixed-dns.example'&&type===28?'fe80::1':type===1?'1.1.1.1':'2606:4700:4700::1111'
   return Response.json({Status:0,Answer:[{type,data}]})
  }
+ if(url.hostname==='api.cloudflare.com'&&/^\/client\/v4\/accounts\/[0-9a-f]{32}\/ai\/v1\/chat\/completions$/.test(url.pathname)&&request.method==='POST')return aiGateway(request)
  if(url.pathname==='/mcp-client')return mcp(request)
  if(url.pathname==='/custom-auth'){
   const values={bearer:'Bearer synthetic-bearer',scheme:'Api-Key synthetic-key',header:'synthetic-key',vault:'Bearer vault-fixture-first',vault_basic:'Basic '+btoa('api-user:vault-fixture-first'),rotated:'Api-Key vault-fixture-rotated'}

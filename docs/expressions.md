@@ -81,6 +81,7 @@ Some settings take an expression in place of a fixed value: write `{"$expr": <ex
 | IF / Condition | condition operands (`value`) |
 | Switch / Router | condition operands in each rule |
 | Execute Workflow | `input`, the child's input (replaces `inputPointer`) |
+| AI Agent | `instructions`, `prompt` |
 
 ```json
 {"type":"HTTP Request","config":{"url":"https://api.example.com/orders","method":"POST","body":{

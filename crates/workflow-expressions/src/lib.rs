@@ -399,6 +399,7 @@ pub fn binding_keys(kind: &str) -> &'static [&'static str] {
         "IF / Condition" => &["conditions"],
         "Switch / Router" => &["rules"],
         "Execute Workflow" => &["input"],
+        "AI Agent" => &["instructions", "prompt"],
         _ => &[],
     }
 }

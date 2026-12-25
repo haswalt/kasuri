@@ -682,5 +682,17 @@
         }
       }
     }
+  },
+  {
+    "file": "workflows/42-ai-agent-booking-reply.json",
+    "outputs": {
+      "reply": {
+        "status": "preview",
+        "messageId": null
+      }
+    },
+    "statuses": {
+      "handoff": "skipped"
+    }
   }
 ]
