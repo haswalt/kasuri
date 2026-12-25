@@ -508,6 +508,29 @@ export async function checkMcp(origin, credentials, restart) {
   assert.equal(renamed.status, 'updated')
   assert.equal((await tableTool('data_table_get', { tableId: createdTable.tableId })).table.definition.name, rename.name)
   assert.equal((await tableTool('data_table_rename', { ...rename, idempotencyKey: 'oauth-table-stale-rename' })).status, 'conflict')
+  // Schema changes: a stricter schema is checked against records; indexes serve equality queries.
+  assert.ok(dataTools.includes('data_table_alter'))
+  for (const [key, value] of [['a', { status: 'open' }], ['b', { status: 'closed' }], ['c', { status: 'open' }], ['d', {}]]) {
+    await tableTool('data_apply', { command: { operation: 'put', tableId: 'oauth-table', key, value }, idempotencyKey: 'oauth-row-' + key })
+  }
+  let tableVersion = (await tableTool('data_table_get', { tableId: 'oauth-table' })).table.version
+  const required = await tableTool('data_table_alter', { tableId: 'oauth-table', fields: [{ name: 'status', kind: 'string', required: true }], indexes: ['status'], expectedVersion: tableVersion, idempotencyKey: 'oauth-alter-required' })
+  assert.equal(required.status, 'incompatible', JSON.stringify(required))
+  assert.equal(required.key, 'd')
+  const indexed = await tableTool('data_table_alter', { tableId: 'oauth-table', fields: [{ name: 'status', kind: 'string' }], indexes: ['status'], expectedVersion: tableVersion, idempotencyKey: 'oauth-alter-index' })
+  assert.equal(indexed.status, 'updated', JSON.stringify(indexed))
+  assert.equal(indexed.version, tableVersion + 1)
+  assert.deepEqual((await tableTool('data_table_get', { tableId: 'oauth-table' })).table.definition.indexes, ['status'])
+  const open = await tableTool('data_query', { tableId: 'oauth-table', query: { filters: [{ pointer: '/status', operator: 'eq', value: 'open' }] } })
+  assert.deepEqual(open.rows.map(row => row.key), ['a', 'c'], JSON.stringify(open))
+  assert.equal(open.scanned, 2)
+  // Removing the index keeps the same answers by scanning.
+  tableVersion = indexed.version
+  const unindexed = await tableTool('data_table_alter', { tableId: 'oauth-table', fields: [{ name: 'status', kind: 'string' }], indexes: [], expectedVersion: tableVersion, idempotencyKey: 'oauth-alter-unindex' })
+  assert.equal(unindexed.status, 'updated')
+  const scanned = await tableTool('data_query', { tableId: 'oauth-table', query: { filters: [{ pointer: '/status', operator: 'eq', value: 'open' }] } })
+  assert.deepEqual(scanned.rows.map(row => row.key), ['a', 'c'])
+  assert.equal(scanned.scanned, 4)
   await owner('mcp/credentials/' + builder.id, 'DELETE')
   await rpc(builder.token, 'ping', {}, 401)
   assert.equal(
@@ -515,6 +538,6 @@ export async function checkMcp(origin, credentials, restart) {
     false
   )
   console.log(
-    'MCP checks passed: discovery, isolated bearer scopes, idempotency/restart, CAS, audit, OAuth consent/PKCE/audience, scoped table management, refresh replay and revocation.'
+    'MCP checks passed: discovery, isolated bearer scopes, idempotency/restart, CAS, audit, OAuth consent/PKCE/audience, scoped table management and schema changes, refresh replay and revocation.'
   )
 }

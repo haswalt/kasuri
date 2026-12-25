@@ -1,6 +1,7 @@
 import type { DataField } from '../../../../packages/contracts/src/index'
 import { Button } from '../design/ui'
 import { styles } from '../design/styles'
+import { css } from '../../styled-system/css'
 
 const kinds: [DataField['kind'], string][] = [
   ['string', 'Text'], ['number', 'Number'], ['boolean', 'Boolean'],
@@ -26,7 +27,7 @@ export function DataFieldsEditor({ fields, onChange }: {
         onChange={event => edit(index, { kind: event.target.value as DataField['kind'] })}>
         {kinds.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </select></label>
-      <label><input type="checkbox" checked={Boolean(field.required)}
+      <label className={css({ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: '8px' })}><input type="checkbox" className={css({ width: '16px', height: '16px', flexShrink: 0 })} checked={Boolean(field.required)}
         onChange={event => edit(index, { required: event.target.checked })} /> Required</label>
       <Button type="button" visual="ghost" onClick={() => onChange(fields.filter((_, position) => position !== index))}>
         Remove field {index + 1}

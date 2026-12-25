@@ -4,7 +4,7 @@ Status: the runtime-independent `workflow-data` crate, SQLite host and owner man
 
 Data Tables and Context Store share one storage model. A table holds keyed JSON objects with optional declared field types and required fields; a context namespace holds arbitrary keyed JSON values. Hosts scope stores to the selected workspace and verify membership before access.
 
-The initial primitives cover table creation/name changes, row get/put/patch/delete, insert-if-absent, version-checked writes and filtered queries ordered by key. Record versions come from a monotonic table data revision, so deleting and reinserting a key cannot accidentally satisfy an old version check. Field-schema migrations and secondary indexes remain to be implemented.
+The primitives cover table creation, renames and schema changes, row get/put/patch/delete, insert-if-absent, version-checked writes and filtered queries ordered by key. Record versions come from a monotonic table data revision, so deleting and reinserting a key cannot accidentally satisfy an old version check. Tables can index fields for equality filters (see [schema changes and indexes](#schema-changes-and-indexes)).
 
 TTL is optional. Expired rows are absent from reads and ordinary queries and can be claimed again by a new insert-if-absent operation. Replaying an original successful task receipt returns its original result even after TTL expiry; recovery never repeats that task's mutation. A different business event/run uses a different receipt key. A workflow must branch on the claim result before performing a protected effect.
 
@@ -43,7 +43,7 @@ A context namespace uses the same command with `kind: "context"` and no declared
 {"idempotencyKey":"claim-event-123","command":{"operation":"insert_if_absent","tableId":"events","key":"event-123","value":{"active":true},"ttlMs":60000}}
 ```
 
-The result reports `status: "inserted"` and `inserted: true`, or `status: "existing"` and `inserted: false`. Other commands are `get_table`, `rename_table`, `get`, `put`, `patch`, `delete` and `query`. `put` is an explicit upsert; supply a row `expectedVersion` for compare-and-set. `delete` also accepts an optional expected row version. Metadata renames require the table's metadata version. Schema alteration and secondary indexes remain pending.
+The result reports `status: "inserted"` and `inserted: true`, or `status: "existing"` and `inserted: false`. Other commands are `get_table`, `rename_table`, `alter_table`, `get`, `put`, `patch`, `delete` and `query`. `put` is an explicit upsert; supply a row `expectedVersion` for compare-and-set. `delete` also accepts an optional expected row version. Metadata renames require the table's metadata version.
 
 ```json
 {"command":{"operation":"query","tableId":"events","query":{"limit":25,"filters":[{"pointer":"/active","operator":"eq","value":true}]}}}
@@ -56,6 +56,23 @@ Rows, table definitions and receipts live in dedicated SQLite tables outside wor
 `patch` changes only supplied top-level object fields, optionally removes named `removeFields`, preserves expiry and validates the resulting row schema. An optional expected row version protects it from concurrent changes. Unmentioned fields remain intact; an unchanged patch preserves the row version.
 
 MCP exposes metadata/read tools under explicit `data_read` and mutations under `data_write`; existing grants are unchanged. See [dataset management scopes and recovery](mcp.md#dataset-management). Agent reads apply credential-field redaction, and partial patches preserve unmentioned fields without copying masked values back into storage.
+
+## Schema changes and indexes
+
+`alter_table` replaces a table's `fields` and `indexes` under the table's metadata version, like a rename:
+
+```json
+{"command":{"operation":"alter_table","tableId":"orders","fields":[{"name":"status","kind":"string","required":true},{"name":"total","kind":"number"}],"indexes":["status"],"expectedVersion":3},"idempotencyKey":"orders-schema-4"}
+```
+
+- A change that could make existing records invalid (a new field, a field becoming required, or a changed type other than to `any`) checks every live record first. The first record that doesn't fit is reported as `{"status":"incompatible","key":"...","reason":"..."}` and nothing changes; fix or delete it and retry. Removing fields, making them optional or loosening them to `any` needs no check.
+- The check reads at most 10,000 stored records (16 MiB), counting expired records not yet removed. Larger tables can still loosen their schema and change indexes, but a stricter change is refused, so the check never holds up the workspace for long.
+- A workflow that runs `create_table` with the table's original definition gets `status: "conflict"` (with the current table) after a schema change, instead of `existing`. Branch on `table.definition` or drop the step once the table exists.
+- Results are `updated` (version incremented), `unchanged`, `conflict` (stale version) or `incompatible`. Workflow nodes can't change schemas; use the dashboard (**Edit schema**), the owner API or MCP `data_table_alter`.
+
+`indexes` (also accepted by `create_table`) lists up to 8 declared `string`, `number` or `boolean` fields. A query with an `eq` filter on an indexed top-level field (`"pointer":"/status"`) reads only matching records, in the same key order, so cursors and results are the same as a full scan; other filters still apply to those records. Without an index, a query scans up to 1,000 records per page, so a selective filter on a large table can return few rows per page. In the dashboard, indexed fields are marked **indexed**.
+
+The SQLite host keeps one partial expression index per indexed field (`data_ix:<table>:<field>`), created or dropped in the same transaction as the schema change. Each index adds a small cost to every write of that table. Integers beyond ±2^53 can't be matched through the index and fall back to a scan. Simulations copy live records and use the same indexes.
 
 ## Simulation isolation
 

@@ -55,6 +55,16 @@ fn definitions() -> Vec<(&'static str, &'static str, &'static str, bool, Value)>
             ),
         ),
         (
+            "data_table_alter",
+            "data_write",
+            "Replace a data table's typed fields and indexes. Read its current metadata version with data_table_get first. Changes that could invalidate existing records (new or required fields, changed types) check every record first and return status incompatible with the first failing key; tables over 10,000 records can only loosen. Index string, number or boolean fields that queries filter by equality.",
+            true,
+            mutate(
+                json!({"tableId":id,"fields":workflow_data::definition_schema()["properties"]["fields"].clone(),"indexes":workflow_data::definition_schema()["properties"]["indexes"].clone(),"expectedVersion":version}),
+                vec!["tableId", "fields", "expectedVersion"],
+            ),
+        ),
+        (
             "data_get",
             "data_read",
             "Read one unexpired keyed record. Common credential fields are redacted.",
@@ -474,6 +484,7 @@ fn execute(
             "data_table_get"=>(vec![workflow_data::Command::GetTable{table_id:required(args,"tableId")?.into()}],false,None),
             "data_table_create"=>(vec![workflow_data::Command::CreateTable{definition:serde_json::from_value(args["definition"].clone()).map_err(|_|err("invalid_arguments","Invalid data table definition"))?}],false,args["idempotencyKey"].as_str()),
             "data_table_rename"=>(vec![workflow_data::Command::RenameTable{table_id:required(args,"tableId")?.into(),name:required(args,"name")?.into(),expected_version:args["expectedVersion"].as_u64().ok_or_else(||err("invalid_arguments","Use the current table version"))?}],false,args["idempotencyKey"].as_str()),
+            "data_table_alter"=>(vec![serde_json::from_value::<workflow_data::Command>(json!({"operation":"alter_table","tableId":args["tableId"],"fields":args["fields"],"indexes":args.get("indexes").cloned().unwrap_or(json!([])),"expectedVersion":args["expectedVersion"]})).map_err(|_|err("invalid_arguments","Use fields, optional indexes and the current table version"))?],false,args["idempotencyKey"].as_str()),
             "data_get"=>(vec![serde_json::from_value::<workflow_data::Command>(json!({"operation":"get","tableId":args["tableId"],"key":args["key"]})).map_err(|_|err("invalid_arguments","Invalid keyed read"))?],false,None),
             "data_query"=>(vec![serde_json::from_value::<workflow_data::Command>(json!({"operation":"query","tableId":args["tableId"],"query":args.get("query").cloned().unwrap_or(json!({}))})).map_err(|_|err("invalid_arguments","Invalid query"))?],false,None),
             "data_apply"=>(vec![serde_json::from_value::<workflow_data::Command>(args["command"].clone()).map_err(|_|err("invalid_arguments","Invalid data command"))?],false,args["idempotencyKey"].as_str()),
@@ -897,7 +908,7 @@ fn compact_data(value: Value) -> Value {
     if let Some(results) = value["results"].as_array() {
         return json!({"results":results.iter().cloned().map(compact_data).collect::<Vec<_>>()});
     }
-    json!({"status":value["status"],"imported":value["imported"],"skippedExpired":value["skippedExpired"],"inserted":value["inserted"],"deleted":value["deleted"],"rowVersion":value["row"]["version"],"expiresAt":value["row"]["expiresAt"],"tableId":value["table"]["definition"]["id"],"version":value["table"]["version"],"dataRevision":value.get("dataRevision").or_else(||value.pointer("/table/dataRevision")),"detailsTool":if value.get("imported").is_some(){"data_query"}else if value["table"].is_object(){"data_table_get"}else{"data_get"}})
+    json!({"status":value["status"],"imported":value["imported"],"skippedExpired":value["skippedExpired"],"inserted":value["inserted"],"deleted":value["deleted"],"key":value["key"],"reason":value["reason"],"rowVersion":value["row"]["version"],"expiresAt":value["row"]["expiresAt"],"tableId":value["table"]["definition"]["id"],"version":value["table"]["version"],"dataRevision":value.get("dataRevision").or_else(||value.pointer("/table/dataRevision")),"detailsTool":if value.get("imported").is_some(){"data_query"}else if value["table"].is_object(){"data_table_get"}else{"data_get"}})
 }
 fn content(result: Result<Value, Value>) -> Value {
     let error = result.is_err();

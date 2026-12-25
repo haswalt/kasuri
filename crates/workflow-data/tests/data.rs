@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use workflow_data::{Command, ErrorCode, Filter, MemoryStore, Operator, Query};
+use workflow_data::{Command, ErrorCode, Filter, MemoryStore, Operator, Query, Row, Store};
 fn command(value: Value) -> Command {
     serde_json::from_value(value).unwrap()
 }
@@ -406,4 +406,220 @@ fn receipt_completion_clock_survives_replay_and_legacy_deserialization() {
     let serialized = serde_json::to_value(&store.receipts["timed-write"]).unwrap();
     let restored: workflow_data::Receipt = serde_json::from_value(serialized).unwrap();
     assert_eq!(restored.completed_at, Some(10));
+}
+
+fn order(key: &str, value: Value) -> Command {
+    command(json!({"operation":"put","tableId":"orders","key":key,"value":value}))
+}
+fn orders(store: &mut MemoryStore, indexes: Value) {
+    store
+        .execute(command(json!({"operation":"create_table","definition":{"id":"orders","name":"Orders","kind":"table","fields":[{"name":"status","kind":"string"},{"name":"total","kind":"number"},{"name":"paid","kind":"boolean"}],"indexes":indexes}})), Some("create"), 1)
+        .unwrap();
+    for i in 0..300 {
+        let status = if i % 30 == 0 { "open" } else { "closed" };
+        store
+            .execute(
+                order(
+                    &format!("o{i:03}"),
+                    json!({"status":status,"total":i % 7,"paid":i % 2 == 0}),
+                ),
+                Some(&format!("o{i}")),
+                2,
+            )
+            .unwrap();
+    }
+}
+fn query_all(store: &mut MemoryStore, filters: Value) -> (Vec<String>, usize) {
+    let (mut keys, mut scanned, mut cursor) = (vec![], 0, Value::Null);
+    loop {
+        let result = store
+            .execute(command(json!({"operation":"query","tableId":"orders","query":{"limit":4,"cursor":cursor,"filters":filters}})), None, 3)
+            .unwrap();
+        keys.extend(
+            result["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["key"].as_str().unwrap().to_owned()),
+        );
+        scanned += result["scanned"].as_u64().unwrap() as usize;
+        cursor = result["nextCursor"].clone();
+        if cursor.is_null() {
+            return (keys, scanned);
+        }
+    }
+}
+
+#[test]
+fn indexed_equality_queries_return_the_same_pages_while_reading_only_matches() {
+    let mut plain = MemoryStore::default();
+    orders(&mut plain, json!([]));
+    let mut indexed = MemoryStore::default();
+    orders(&mut indexed, json!(["status", "paid"]));
+    for filters in [
+        json!([{"pointer":"/status","operator":"eq","value":"open"}]),
+        json!([{"pointer":"/paid","operator":"eq","value":true},{"pointer":"/total","operator":"gt","value":3}]),
+        json!([{"pointer":"/total","operator":"eq","value":2}]),
+    ] {
+        let (expected, full) = query_all(&mut plain, filters.clone());
+        let (keys, scanned) = query_all(&mut indexed, filters.clone());
+        assert_eq!(keys, expected, "{filters}");
+        assert_eq!(full, 300, "unindexed queries scan the table");
+        if filters[0]["pointer"] == "/total" {
+            assert_eq!(scanned, 300, "total isn't indexed");
+        } else {
+            assert!(
+                scanned < 300 && scanned >= keys.len(),
+                "{filters}: scanned {scanned}"
+            );
+        }
+    }
+    assert_eq!(
+        query_all(
+            &mut indexed,
+            json!([{"pointer":"/status","operator":"eq","value":"open"}])
+        )
+        .1,
+        10
+    );
+}
+
+#[test]
+fn indexes_must_name_declared_scalar_fields() {
+    let mut store = MemoryStore::default();
+    for indexes in [
+        json!(["missing"]),
+        json!(["status", "status"]),
+        json!(["tags"]),
+    ] {
+        let definition = json!({"id":"t","name":"T","kind":"table","fields":[{"name":"status","kind":"string"},{"name":"tags","kind":"array"}],"indexes":indexes});
+        let error = store
+            .execute(
+                command(json!({"operation":"create_table","definition":definition})),
+                Some("c"),
+                1,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{indexes}");
+    }
+    // Existing definitions without indexes keep their serialized form.
+    create(&mut store);
+    let table = store
+        .execute(
+            command(json!({"operation":"get_table","tableId":"events"})),
+            None,
+            1,
+        )
+        .unwrap();
+    assert!(table["table"]["definition"].get("indexes").is_none());
+}
+
+#[test]
+fn schema_changes_check_existing_rows_only_when_stricter() {
+    let mut store = MemoryStore::default();
+    orders(&mut store, json!([]));
+    let alter = |fields: Value, indexes: Value, version: u64| {
+        command(
+            json!({"operation":"alter_table","tableId":"orders","fields":fields,"indexes":indexes,"expectedVersion":version}),
+        )
+    };
+    let base = json!([{"name":"status","kind":"string"},{"name":"total","kind":"number"},{"name":"paid","kind":"boolean"}]);
+    // Stale versions conflict without changes.
+    assert_eq!(
+        store
+            .execute(alter(base.clone(), json!(["status"]), 9), Some("a0"), 4)
+            .unwrap()["status"],
+        "conflict"
+    );
+    // Adding an index needs no row check and bumps the version.
+    let updated = store
+        .execute(alter(base.clone(), json!(["status"]), 1), Some("a1"), 4)
+        .unwrap();
+    assert_eq!(updated["status"], "updated");
+    assert_eq!(updated["table"]["version"], 2);
+    assert_eq!(updated["table"]["definition"]["indexes"], json!(["status"]));
+    assert_eq!(
+        store
+            .execute(alter(base.clone(), json!(["status"]), 2), Some("a2"), 4)
+            .unwrap()["status"],
+        "unchanged"
+    );
+    // Requiring a field that one row lacks is refused, naming the row.
+    store
+        .execute(order("z-incomplete", json!({"total":1})), Some("z"), 4)
+        .unwrap();
+    let required = json!([{"name":"status","kind":"string","required":true},{"name":"total","kind":"number"},{"name":"paid","kind":"boolean"}]);
+    let refused = store
+        .execute(alter(required.clone(), json!(["status"]), 2), Some("a3"), 5)
+        .unwrap();
+    assert_eq!(refused["status"], "incompatible");
+    assert_eq!(refused["key"], "z-incomplete");
+    assert_eq!(refused["table"]["version"], 2);
+    // Changing a type is checked too; loosening to any is not.
+    let retyped = json!([{"name":"status","kind":"number"},{"name":"total","kind":"number"},{"name":"paid","kind":"boolean"}]);
+    assert_eq!(
+        store
+            .execute(alter(retyped, json!([]), 2), Some("a4"), 5)
+            .unwrap()["status"],
+        "incompatible"
+    );
+    let loose = json!([{"name":"status","kind":"any"},{"name":"total","kind":"number"}]);
+    assert_eq!(
+        store
+            .execute(alter(loose, json!([]), 2), Some("a5"), 5)
+            .unwrap()["status"],
+        "updated"
+    );
+    // Once the row is fixed, the stricter schema applies to later writes.
+    store
+        .execute(
+            command(json!({"operation":"delete","tableId":"orders","key":"z-incomplete"})),
+            Some("d"),
+            6,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .execute(alter(required, json!(["status"]), 3), Some("a6"), 6)
+            .unwrap()["status"],
+        "updated"
+    );
+    let missing = store
+        .execute(order("new", json!({"total":1})), Some("n"), 7)
+        .unwrap_err();
+    assert_eq!(missing.code, ErrorCode::InvalidRequest);
+}
+
+#[test]
+fn stricter_schema_changes_on_very_large_tables_are_refused() {
+    let mut store = MemoryStore::default();
+    store.execute(command(json!({"operation":"create_table","definition":{"id":"big","name":"Big","kind":"table","fields":[{"name":"n","kind":"number"}]}})), Some("c"), 1).unwrap();
+    for i in 0..=workflow_data::MAX_ALTER_ROWS {
+        let key = format!("k{i:06}");
+        Store::save_row(
+            &mut store,
+            "big",
+            Row {
+                key,
+                value: json!({"n":i}),
+                version: 1,
+                expires_at: None,
+            },
+        )
+        .unwrap();
+    }
+    let stricter = command(
+        json!({"operation":"alter_table","tableId":"big","fields":[{"name":"n","kind":"number","required":true}],"expectedVersion":1}),
+    );
+    assert_eq!(
+        store.execute(stricter, Some("a"), 2).unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+    let optional = command(
+        json!({"operation":"alter_table","tableId":"big","fields":[{"name":"n","kind":"any"}],"expectedVersion":1}),
+    );
+    assert_eq!(
+        store.execute(optional, Some("b"), 2).unwrap()["status"],
+        "updated"
+    );
 }

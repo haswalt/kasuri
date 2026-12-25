@@ -15,6 +15,22 @@ const RECEIPTS: &str = "CREATE TABLE IF NOT EXISTS data_receipts (scope TEXT NOT
 fn storage_error(_: impl std::fmt::Display) -> DataError {
     workflow_data::error(ErrorCode::Storage, "Data storage operation failed")
 }
+/// Table IDs and field names are validated identifiers (letters, digits, `-`
+/// and `_`), so they can appear in SQL text; checked again before use.
+fn valid_identifier(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+fn index_name(table: &str, field: &str) -> String {
+    format!("\"data_ix:{table}:{field}\"")
+}
+/// The SQL expression for a top-level field of a stored row's value.
+fn field_value(field: &str) -> String {
+    format!("json_extract(body,'$.value.\"{field}\"')")
+}
 fn invalid(message: &str) -> DataError {
     workflow_data::error(ErrorCode::InvalidRequest, message)
 }
@@ -136,6 +152,43 @@ impl Store for SqlDataStore {
         )
     }
     fn save_table(&mut self, table: Table) -> workflow_data::Result<()> {
+        // Indexes are shared by every scope holding the table, so simulation
+        // copies use them too; only live definitions change them.
+        if self.scope == "live" {
+            let id = &table.definition.id;
+            let before = self
+                .table(id)?
+                .map(|t| t.definition.indexes)
+                .unwrap_or_default();
+            for field in before
+                .iter()
+                .filter(|f| !table.definition.indexes.contains(f))
+            {
+                self.sql
+                    .exec(
+                        &format!("DROP INDEX IF EXISTS {}", index_name(id, field)),
+                        None,
+                    )
+                    .map_err(storage_error)?;
+            }
+            for field in table
+                .definition
+                .indexes
+                .iter()
+                .filter(|f| !before.contains(f))
+            {
+                self.sql
+                    .exec(
+                        &format!(
+                            "CREATE INDEX IF NOT EXISTS {} ON data_rows(scope,{},key) WHERE table_id='{id}'",
+                            index_name(id, field),
+                            field_value(field)
+                        ),
+                        None,
+                    )
+                    .map_err(storage_error)?;
+            }
+        }
         self.sql.exec("INSERT INTO data_tables(scope,id,body) VALUES(?,?,?) ON CONFLICT(scope,id) DO UPDATE SET body=excluded.body",Some(vec![self.scope.clone().into(),table.definition.id.clone().into(),serde_json::to_string(&table).map_err(storage_error)?.into()])).map_err(storage_error)?;
         Ok(())
     }
@@ -165,6 +218,66 @@ impl Store for SqlDataStore {
         limit: usize,
     ) -> workflow_data::Result<ScanPage> {
         let cursor=self.sql.exec("SELECT body FROM data_rows WHERE scope=? AND table_id=? AND key>? ORDER BY key LIMIT ?",Some(vec![self.scope.clone().into(),table.into(),after.unwrap_or("").into(),((limit+1)as i64).into()])).map_err(storage_error)?;
+        self.page(cursor, limit)
+    }
+    fn scan_equal(
+        &mut self,
+        table: &str,
+        field: &str,
+        value: &Value,
+        after: Option<&str>,
+        limit: usize,
+    ) -> workflow_data::Result<Option<ScanPage>> {
+        const SAFE: i64 = 9_007_199_254_740_991;
+        let bound = match value {
+            Value::String(text) => SqlStorageValue::String(text.clone()),
+            Value::Bool(flag) => SqlStorageValue::Integer(i64::from(*flag)),
+            Value::Number(n) => match n.as_i64() {
+                // Larger integers would lose precision on the way to SQLite.
+                Some(i) if (-SAFE..=SAFE).contains(&i) => SqlStorageValue::Integer(i),
+                Some(_) => return Ok(None),
+                None if n.is_u64() => return Ok(None),
+                None => SqlStorageValue::Float(n.as_f64().unwrap_or(f64::NAN)),
+            },
+            _ => return Ok(None),
+        };
+        if !valid_identifier(table) || !valid_identifier(field) {
+            return Ok(None);
+        }
+        // The literal table ID lets SQLite pick the table's partial index.
+        let query = format!(
+            "SELECT body FROM data_rows WHERE table_id='{table}' AND scope=? AND {}=? AND key>? ORDER BY key LIMIT ?",
+            field_value(field)
+        );
+        let cursor = self
+            .sql
+            .exec(
+                &query,
+                Some(vec![
+                    self.scope.clone().into(),
+                    bound,
+                    after.unwrap_or("").into(),
+                    ((limit + 1) as i64).into(),
+                ]),
+            )
+            .map_err(storage_error)?;
+        self.page(cursor, limit).map(Some)
+    }
+    fn receipt(&mut self, key: &str) -> workflow_data::Result<Option<Receipt>> {
+        self.read("SELECT body FROM data_receipts WHERE scope=? AND domain=? AND key=? AND (expires_at IS NULL OR expires_at>?)",vec![self.scope.clone().into(),self.domain.clone().into(),key.into(),(self.time as i64).into()])
+    }
+    fn save_receipt(&mut self, receipt: Receipt) -> workflow_data::Result<()> {
+        let expiry = if self.run_id.is_some() {
+            SqlStorageValue::Null
+        } else {
+            (self.time.saturating_add(86_400_000) as i64).into()
+        };
+        self.sql.exec("INSERT INTO data_receipts(scope,domain,key,body,run_id,expires_at) VALUES(?,?,?,?,?,?) ON CONFLICT(scope,domain,key) DO UPDATE SET body=excluded.body,run_id=excluded.run_id,expires_at=excluded.expires_at",Some(vec![self.scope.clone().into(),self.domain.clone().into(),receipt.key.clone().into(),serde_json::to_string(&receipt).map_err(storage_error)?.into(),self.run_id.clone().map(SqlStorageValue::String).unwrap_or(SqlStorageValue::Null),expiry])).map_err(storage_error)?;
+        Ok(())
+    }
+}
+impl SqlDataStore {
+    fn page(&self, cursor: SqlCursor, limit: usize) -> workflow_data::Result<ScanPage> {
         let mut rows = Vec::new();
         let mut bytes = 0;
         let mut more = false;
@@ -182,18 +295,6 @@ impl Store for SqlDataStore {
             rows.push(row);
         }
         Ok(ScanPage { rows, more })
-    }
-    fn receipt(&mut self, key: &str) -> workflow_data::Result<Option<Receipt>> {
-        self.read("SELECT body FROM data_receipts WHERE scope=? AND domain=? AND key=? AND (expires_at IS NULL OR expires_at>?)",vec![self.scope.clone().into(),self.domain.clone().into(),key.into(),(self.time as i64).into()])
-    }
-    fn save_receipt(&mut self, receipt: Receipt) -> workflow_data::Result<()> {
-        let expiry = if self.run_id.is_some() {
-            SqlStorageValue::Null
-        } else {
-            (self.time.saturating_add(86_400_000) as i64).into()
-        };
-        self.sql.exec("INSERT INTO data_receipts(scope,domain,key,body,run_id,expires_at) VALUES(?,?,?,?,?,?) ON CONFLICT(scope,domain,key) DO UPDATE SET body=excluded.body,run_id=excluded.run_id,expires_at=excluded.expires_at",Some(vec![self.scope.clone().into(),self.domain.clone().into(),receipt.key.clone().into(),serde_json::to_string(&receipt).map_err(storage_error)?.into(),self.run_id.clone().map(SqlStorageValue::String).unwrap_or(SqlStorageValue::Null),expiry])).map_err(storage_error)?;
-        Ok(())
     }
 }
 #[derive(Deserialize)]
@@ -447,7 +548,7 @@ impl WorkflowWorkspace {
             let replayed=if let Some(key)=receipt.as_deref(){store.receipt(key)?.is_some()}else{false};
             let ids:BTreeSet<String>=commands.iter().map(|c|c.table_id().to_string()).collect();
             let before:Vec<_>=if workspace.is_some(){ids.iter().map(|id|store.table(id)).collect::<workflow_data::Result<_>>()?}else{vec![]};
-            let operations:Vec<_>=commands.iter().map(|command|match command {Command::CreateTable{..}=>"create table",Command::RenameTable{..}=>"rename table",Command::InsertIfAbsent{..}=>"insert if absent",Command::Put{..}=>"store row",Command::Patch{..}=>"patch row",Command::Delete{..}=>"delete row",Command::Increment{..}=>"increment counter",Command::ImportRows{..}=>"import rows",Command::Get{..}|Command::GetTable{..}|Command::Query{..}=>"read"}).collect();
+            let operations:Vec<_>=commands.iter().map(|command|match command {Command::CreateTable{..}=>"create table",Command::RenameTable{..}=>"rename table",Command::AlterTable{..}=>"change table schema",Command::InsertIfAbsent{..}=>"insert if absent",Command::Put{..}=>"store row",Command::Patch{..}=>"patch row",Command::Delete{..}=>"delete row",Command::Increment{..}=>"increment counter",Command::ImportRows{..}=>"import rows",Command::Get{..}|Command::GetTable{..}|Command::Query{..}=>"read"}).collect();
             let result=if batch {workflow_data::apply_batch(store,commands,receipt.as_deref().ok_or_else(||invalid("Batches require an idempotencyKey"))?,time)?}else{workflow_data::apply(store,commands.into_iter().next().unwrap(),receipt.as_deref(),time)?};
             let after:Vec<_>=if workspace.is_some(){ids.iter().map(|id|store.table(id)).collect::<workflow_data::Result<_>>()?}else{vec![]};
             if !replayed&&before!=after&&let Some(workspace)=&mut workspace {
