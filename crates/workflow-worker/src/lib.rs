@@ -1,4 +1,5 @@
 //! HTTP, SQLite persistence and alarms, implemented directly with workers-rs.
+mod ai_agent;
 mod data;
 mod email;
 mod external;

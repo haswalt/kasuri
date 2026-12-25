@@ -13,7 +13,6 @@ export const catalogue = [
   { "name": "Email Trigger", "category": "Communication and messaging" },
   { "name": "Send Email", "category": "Communication and messaging" },
   { "name": "Clairic", "category": "AI and LLM" },
-  { "name": "Cloudflare AI Gateway", "category": "AI and LLM" },
   { "name": "Cloudflare MCP Portals", "category": "AI and LLM" },
   { "name": "Sort", "category": "Core platform" },
   {

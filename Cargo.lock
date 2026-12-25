@@ -162,6 +162,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "connectors-ai-agent"
+version = "0.1.0"
+dependencies = [
+ "connector-sdk",
+ "connectors-validation",
+ "serde_json",
+]
+
+[[package]]
 name = "connectors-clairic"
 version = "0.1.0"
 dependencies = [
@@ -1842,6 +1851,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "connector-sdk",
+ "connectors-ai-agent",
  "connectors-clairic",
  "connectors-core",
  "connectors-data",
@@ -1867,6 +1877,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "connector-sdk",
+ "connectors-ai-agent",
  "connectors-clairic",
  "connectors-data",
  "connectors-email",

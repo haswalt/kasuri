@@ -269,6 +269,10 @@ pub fn describe(kind: &str, config: &Map<String, Value>) -> Value {
         "Split / Parallel" => {
             "Enables bounded durable branch concurrency and passes input to each connected success branch. Use Join for explicit completion/failure semantics."
         }
+        connectors_ai_agent::KIND => {
+            output = connectors_ai_agent::output_schema(config);
+            "Calls a model through the deployment's Cloudflare AI Gateway. The prompt (or the node input) is the user message; with tools, the model may call the chosen approved MCP tools up to maxToolCalls times. Answer text is /text, parsed JSON output is /json. Model and tool output are untrusted data. Simulations use simulationResponse."
+        }
         connectors_sentry::KIND => {
             output = object(
                 json!({"status":{"enum":["accepted","preview"]},"eventId":{"type":["string","null"]}}),

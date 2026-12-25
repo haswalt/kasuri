@@ -19,6 +19,7 @@ import { checkPublications } from './publication-checks.mjs'
 import { checkWorkspaces } from './workspace-checks.mjs'
 import { checkMcp } from './mcp-checks.mjs'
 import { checkMcpClient } from './mcp-client-checks.mjs'
+import { checkAiAgent } from './ai-agent-checks.mjs'
 import { checkSentry } from './sentry-checks.mjs'
 import { checkPlatformAuth } from './platform-auth-checks.mjs'
 import { checkMcpDiscovery } from './mcp-discovery-checks.mjs'
@@ -60,7 +61,7 @@ const queues = process.env.RUN_EXECUTION === 'queues'
 // The run-object checks use queues when the suite does, otherwise run objects.
 const offloaded = queues ? 'queues' : 'objects'
 const config = stageRuntimeFixture(data, { queues })
-  .replace('        (name = "HTTP_SECRETS",', '        (name = "SENTRY_PROJECTS", fromEnvironment = "SENTRY_PROJECTS"),\n        (name = "MCP_CONNECTIONS", fromEnvironment = "MCP_CONNECTIONS"),\n        (name = "MCP_PORTAL_CLIENT_ID", fromEnvironment = "MCP_PORTAL_CLIENT_ID"),\n        (name = "MCP_PORTAL_CLIENT_SECRET", fromEnvironment = "MCP_PORTAL_CLIENT_SECRET"),\n        (name = "HTTP_SECRETS",')
+  .replace('        (name = "HTTP_SECRETS",', '        (name = "SENTRY_PROJECTS", fromEnvironment = "SENTRY_PROJECTS"),\n        (name = "MCP_CONNECTIONS", fromEnvironment = "MCP_CONNECTIONS"),\n        (name = "AI_GATEWAY", fromEnvironment = "AI_GATEWAY"),\n        (name = "MCP_PORTAL_CLIENT_ID", fromEnvironment = "MCP_PORTAL_CLIENT_ID"),\n        (name = "MCP_PORTAL_CLIENT_SECRET", fromEnvironment = "MCP_PORTAL_CLIENT_SECRET"),\n        (name = "HTTP_SECRETS",')
   .replace(
     'services = [',
     `services = [(name = "upstream", worker = (modules = [(name = "upstream.mjs", esModule = embed "upstream.mjs")], compatibilityDate = "2026-11-18", bindings = [(name = "TEST_ACCESS_JWKS", fromEnvironment = "TEST_ACCESS_JWKS")])),`
@@ -99,6 +100,7 @@ function start(policy = {}) {
         FAILED_RUN_HISTORY_DAYS: '',
         SENTRY_PROJECTS: '',
         MCP_CONNECTIONS: '',
+        AI_GATEWAY: '',
         MCP_PORTAL_CLIENT_ID: '',
         MCP_PORTAL_CLIENT_SECRET: '',
         // Run the whole suite with run objects (RUN_EXECUTION=objects) or queues.
@@ -152,6 +154,8 @@ try {
     await checkSentry(origin, async policy => { await stop(); start(policy); await healthy(origin) })
   } else if (process.argv.includes('--mcp-client-only')) {
     await checkMcpClient(origin, async policy => { await stop(); start(policy); await healthy(origin) })
+  } else if (process.argv.includes('--ai-agent-only')) {
+    await checkAiAgent(origin, async policy => { await stop(); start(policy); await healthy(origin) })
   } else if (process.argv.includes('--validation-only')) {
     await checkParsing(origin, 'test:runtime-check', async () => {await stop();start();await healthy(origin)})
     await checkValidation(origin, 'test:runtime-check', async () => {await stop();start();await healthy(origin)})
@@ -232,6 +236,7 @@ try {
     await checkHttp(origin)
     await checkSentry(origin, async policy => { await stop(); start(policy); await healthy(origin) })
     await checkMcpClient(origin, async policy => { await stop(); start(policy); await healthy(origin) })
+    await checkAiAgent(origin, async policy => { await stop(); start(policy); await healthy(origin) })
     await stop(); start(); await healthy(origin)
     await checkMcp(origin, 'test:runtime-check', async () => {
       await stop()

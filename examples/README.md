@@ -89,5 +89,6 @@ For dashboard import/export, [sample JSON records](datasets/records.json) and eq
 | [27-merge-collections](workflows/27-merge-collections.json) | Explicit append order and full outer combination by key. |
 | [28-date-expressions](workflows/28-date-expressions.json) | RFC 3339 parsing, millisecond arithmetic, UTC formatting and missing-value checks. |
 | [41-order-summary-expressions](workflows/41-order-summary-expressions.json) | `{"$expr": …}` values in HTTP, IF and Respond settings, with a default for a missing order ID. |
+| [42-ai-agent-booking-reply](workflows/42-ai-agent-booking-reply.json) | An AI Agent checks availability with an MCP tool and drafts a JSON reply; IF sends it or forwards it for review. |
 
 These examples need only import and simulation with `{}`; they contain synthetic data and no credentials.

@@ -10,6 +10,10 @@ The runtime advertises 32 node types: Manual Trigger, Webhook, Email Trigger, Sc
 
 Connect a failed node’s error output through Error Handler to report the safe failure code and run identifiers. Use the [Sentry setup and example](sentry.md) to authorize a project for your workspace.
 
+## AI Agent
+
+Call any model through the deployment's Cloudflare AI Gateway, optionally with approved MCP tools in a bounded loop. Answers can be text or JSON checked against a schema. See [gateway setup, tools and the booking example](ai-agent.md).
+
 ## MCP Client
 
 Use a workspace-approved remote MCP connection to list tool schemas or call one selected tool. The connector maintains an HTTP session for the operation, and simulations use a fixture. See [connection setup and examples](mcp-client.md).
