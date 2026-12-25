@@ -56,7 +56,7 @@ Discovery only lists tools permitted by the credential. The server checks scopes
 | `control` | `runs_pause`, `runs_resume`, `runs_cancel` |
 | `delete` | `workflows_archive`, `workflows_restore` |
 | `data_read` | `data_tables_list`, `data_table_get`, `data_get`, `data_query` |
-| `data_write` | `data_table_create`, `data_table_rename`, `data_apply`, `data_batch` |
+| `data_write` | `data_table_create`, `data_table_rename`, `data_table_alter`, `data_apply`, `data_batch` |
 
 Use `workflows_get` to retrieve the saved graph and its `version`. This edit version changes on saved mutations. `revision` is a monotonic publication counter. Unchanged publish and repeated pause/resume are no-ops and preserve the edit version. Publishing unchanged paused content does not resume triggers. Update passes a `workflow` object and `expectedVersion`. Publication and execution pass `workflowId` and `expectedVersion`. Stale versions return a structured conflict. The UI also submits edit versions, so an agent edit cannot be silently overwritten by a stale UI save. The [HTTP API v2 migration](http-api.md) rejects omitted REST edit preconditions with 428 and stale versions with 409. MCP already requires explicit edit versions.
 
@@ -99,13 +99,13 @@ Dataset scopes are explicit opt-ins. Existing Reader/Builder/Operator credential
 
 Use `data_tables_list` for metadata summaries and `data_table_get` for schema/version details. `data_get` reads a key; `data_query` accepts bounded JSON-pointer filters and keyset cursors. An empty query page may still have `nextCursor`. Input discovery includes the supported command variants and query schema.
 
-`data_table_create` creates a data table or context store with optional typed fields. `data_table_rename` takes the current metadata version from `data_table_get` and preserves its records. Both require `idempotencyKey`. To enable these tools for a client, grant `read`, `data_read` and `data_write` during a new authorization or use a Data editor token.
+`data_table_create` creates a data table or context store with optional typed fields. `data_table_rename` takes the current metadata version from `data_table_get` and preserves its records. `data_table_alter` replaces typed fields and indexes under the same version; a stricter change checks existing records and reports the first failing `key` and `reason` with `status: "incompatible"` ([details](data-storage.md#schema-changes-and-indexes)). All three require `idempotencyKey`. To enable these tools for a client, grant `read`, `data_read` and `data_write` during a new authorization or use a Data editor token.
 
 `data_apply` accepts one mutating `command`; `data_batch` accepts up to 100 mutating `commands`. Both require `idempotencyKey`. Prefer `patch` with an observed row version when changing known fields, so unmentioned fields and expiry remain intact. Credential-shaped values are redacted in read results; writing redaction placeholders is rejected. Replace them deliberately or patch only the fields you know. Data mutations return compact status/version references rather than copying record values into transport receipts; use a read tool for details.
 
 The SQLite host commits data mutations, durable data receipts and semantic audit together. MCP transport receipts provide an additional replay layer. A retry after a lost transport receipt still recovers the stored effect without repeating its mutation or audit. Receipt identities are credential-scoped and separate from owner API/engine domains. The server reserves bounded receipt space before executing a data mutation.
 
-Record deletion is permanent and is explicitly part of `data_write`; it does not reuse the workflow-only `delete` scope. Table deletion/schema migration remain separate implementation increments.
+Record deletion is permanent and is explicitly part of `data_write`; it does not reuse the workflow-only `delete` scope. Table deletion remains a separate implementation increment.
 
 Data workflow execution also requires explicit dataset scopes: simulation needs `data_read`, while starting/resuming live mutations or publishing/resuming their triggers additionally needs `data_write`. The ordinary workflow execution/publication scopes still apply. `runs_get` requires `data_read` for a run containing data nodes because its outputs can contain dataset values. Run controls inspect the pinned run graph; trigger resumption inspects the published graph. Existing workflow grants cannot bypass dataset restrictions by dispatching a data node.
 

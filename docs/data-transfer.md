@@ -52,4 +52,4 @@ Both commands work through Data Tables/Context Store, owner APIs and MCP `data_a
 
 These routes use normal workspace session/authentication and isolation. They are separate from webhook ingress and do not set cookies or enable public access themselves. Reads/previews create no management audit noise; committed changes record table/operation metadata, never imported values. Native CSV behavior uses the pinned [Rust csv crate](https://docs.rs/csv/1.4.0/csv/).
 
-Schema alteration/migrations, secondary query indexes and full spreadsheet column mapping remain separate work.
+Full spreadsheet column mapping remains separate work. Change a table's schema or indexes with `alter_table` ([schema changes and indexes](data-storage.md#schema-changes-and-indexes)).

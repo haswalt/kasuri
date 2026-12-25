@@ -5,7 +5,14 @@ pub fn query_schema() -> Value {
 }
 pub fn definition_schema() -> Value {
     let id = json!({"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]+$"});
-    json!({"type":"object","properties":{"id":id,"name":{"type":"string","minLength":1,"maxLength":160},"kind":{"enum":["table","context"]},"fields":{"type":"array","maxItems":100,"items":{"type":"object","properties":{"name":id,"kind":{"enum":["string","number","boolean","object","array","any"]},"required":{"type":"boolean","default":false}},"required":["name","kind"],"additionalProperties":false}}},"required":["id","name","kind"],"additionalProperties":false})
+    json!({"type":"object","properties":{"id":id,"name":{"type":"string","minLength":1,"maxLength":160},"kind":{"enum":["table","context"]},"fields":fields_schema(),"indexes":indexes_schema()},"required":["id","name","kind"],"additionalProperties":false})
+}
+fn fields_schema() -> Value {
+    let id = json!({"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]+$"});
+    json!({"type":"array","maxItems":100,"items":{"type":"object","properties":{"name":id,"kind":{"enum":["string","number","boolean","object","array","any"]},"required":{"type":"boolean","default":false}},"required":["name","kind"],"additionalProperties":false}})
+}
+fn indexes_schema() -> Value {
+    json!({"type":"array","maxItems":8,"uniqueItems":true,"items":{"type":"string","pattern":"^[A-Za-z0-9_-]+$"},"description":"Declared string, number or boolean fields. Equality filters on an indexed field read only matching records."})
 }
 pub fn command_schema() -> Value {
     let id = json!({"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]+$"});
@@ -21,6 +28,7 @@ pub fn command_schema() -> Value {
     json!({"oneOf":[
         variant("create_table",json!({"definition":definition}),vec!["definition"]),
         variant("rename_table",json!({"tableId":id,"name":{"type":"string","minLength":1,"maxLength":160},"expectedVersion":version}),vec!["tableId","name","expectedVersion"]),
+        variant("alter_table",json!({"tableId":id,"fields":fields_schema(),"indexes":indexes_schema(),"expectedVersion":version}),vec!["tableId","fields","expectedVersion"]),
         variant("get_table",json!({"tableId":id}),vec!["tableId"]),
         variant("get",json!({"tableId":id,"key":key}),vec!["tableId","key"]),
         variant("insert_if_absent",json!({"tableId":id,"key":key,"value":{},"ttlMs":ttl}),vec!["tableId","key","value"]),

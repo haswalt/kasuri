@@ -13,7 +13,7 @@ export type WebhookEndpoint = { configured: boolean; endpointId?: string | null;
 
 export type DataKind = 'table' | 'context'
 export type DataField = { name: string; kind: 'string' | 'number' | 'boolean' | 'object' | 'array' | 'any'; required?: boolean }
-export type DataDefinition = { id: string; name: string; kind: DataKind; fields: DataField[] }
+export type DataDefinition = { id: string; name: string; kind: DataKind; fields: DataField[]; indexes?: string[] }
 export type DataTable = { definition: DataDefinition; version: number; dataRevision: number }
 export type DataTableSummary = { id: string; name: string; kind: DataKind; fieldCount: number; version: number; dataRevision: number }
 export type DataRow = { key: string; value: Json; version: number; expiresAt: number | null }
@@ -25,6 +25,7 @@ export type DataCommand =
   | {operation:"import_rows";tableId:string;rows:ImportRow[];mode?:"insert"|"upsert";expectedDataRevision?:number}
   | { operation: 'create_table'; definition: DataDefinition }
   | { operation: 'rename_table'; tableId: string; name: string; expectedVersion: number }
+  | { operation: 'alter_table'; tableId: string; fields: DataField[]; indexes?: string[]; expectedVersion: number }
   | { operation: 'get_table'; tableId: string }
   | { operation: 'get'; tableId: string; key: string }
   | { operation: 'insert_if_absent'; tableId: string; key: string; value: Json; ttlMs?: number }
@@ -32,5 +33,5 @@ export type DataCommand =
   | { operation: 'patch'; tableId: string; key: string; patch: Record<string, Json>; removeFields?: string[]; expectedVersion?: number }
   | { operation: 'delete'; tableId: string; key: string; expectedVersion?: number }
   | { operation: 'query'; tableId: string; query?: DataQuery }
-export type DataResult = { imported?:number;skippedExpired?:number;dataRevision?:number; status?: string; table?: DataTable; row?: DataRow | null; rows?: DataRow[]; nextCursor?: string | null; scanned?: number; inserted?: boolean; deleted?: boolean; results?: DataResult[] }
+export type DataResult = { key?: string; reason?: string; imported?:number;skippedExpired?:number;dataRevision?:number; status?: string; table?: DataTable; row?: DataRow | null; rows?: DataRow[]; nextCursor?: string | null; scanned?: number; inserted?: boolean; deleted?: boolean; results?: DataResult[] }
 export type DataResponse = { result: DataResult; replayed: boolean }

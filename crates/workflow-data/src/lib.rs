@@ -16,6 +16,13 @@ pub const MAX_VALUE_BYTES: usize = 32_768;
 pub const MAX_PAGE_SIZE: usize = 100;
 pub const MAX_SCAN_SIZE: usize = 1000;
 pub const MAX_SCAN_BYTES: usize = 1_048_576;
+/// Indexed fields per table.
+pub const MAX_INDEXES: usize = 8;
+/// Stored rows (and scan pages, each at most [`MAX_SCAN_BYTES`]) read when a
+/// schema change could make existing rows invalid. Larger tables can only
+/// loosen their schema, which keeps the check's work bounded.
+pub const MAX_ALTER_ROWS: usize = 10_000;
+const MAX_ALTER_PAGES: usize = 16;
 const MAX_QUERY_BYTES: usize = 60_000;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +56,11 @@ pub struct Definition {
     pub kind: TableKind,
     #[serde(default)]
     pub fields: Vec<Field>,
+    /// Declared string, number or boolean fields whose equality filters read
+    /// only matching rows. Omitted when empty, so existing definitions keep
+    /// their serialized form.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indexes: Vec<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,6 +156,15 @@ pub enum Command {
         name: String,
         expected_version: u64,
     },
+    /// Replace a table's fields and indexes. Existing live rows are checked
+    /// when the change could make them invalid.
+    AlterTable {
+        table_id: String,
+        fields: Vec<Field>,
+        #[serde(default)]
+        indexes: Vec<String>,
+        expected_version: u64,
+    },
     GetTable {
         table_id: String,
     },
@@ -193,6 +214,7 @@ impl Command {
         match self {
             Self::CreateTable { definition } => &definition.id,
             Self::RenameTable { table_id, .. }
+            | Self::AlterTable { table_id, .. }
             | Self::GetTable { table_id }
             | Self::Get { table_id, .. }
             | Self::InsertIfAbsent { table_id, .. }
@@ -263,6 +285,20 @@ pub trait Store {
     /// Key-ordered, exclusive cursor, including physically retained expired rows.
     /// Return at most limit rows and MAX_SCAN_BYTES, with explicit continuation.
     fn scan(&mut self, table: &str, after: Option<&str>, limit: usize) -> Result<ScanPage>;
+    /// Like [`Store::scan`], restricted to rows whose top-level `field` equals
+    /// `value`, for a field the table indexes. The page may include rows that
+    /// don't match (queries check every filter again) but must not skip any
+    /// that do. `None` means the store has no index and the caller scans.
+    fn scan_equal(
+        &mut self,
+        _table: &str,
+        _field: &str,
+        _value: &Value,
+        _after: Option<&str>,
+        _limit: usize,
+    ) -> Result<Option<ScanPage>> {
+        Ok(None)
+    }
     fn receipt(&mut self, key: &str) -> Result<Option<Receipt>>;
     fn save_receipt(&mut self, receipt: Receipt) -> Result<()>;
 }
@@ -298,7 +334,49 @@ fn validate_definition(definition: &Definition) -> Result<()> {
             "Context namespaces hold arbitrary JSON values without table fields",
         ));
     }
+    let mut indexed = std::collections::BTreeSet::new();
+    if definition.indexes.len() > MAX_INDEXES
+        || !definition.indexes.iter().all(|name| {
+            indexed.insert(name)
+                && definition.fields.iter().any(|f| {
+                    &f.name == name
+                        && matches!(
+                            f.kind,
+                            FieldType::String | FieldType::Number | FieldType::Boolean
+                        )
+                })
+        })
+    {
+        return Err(error(
+            ErrorCode::InvalidRequest,
+            "Indexes must name up to 8 distinct string, number or boolean fields",
+        ));
+    }
     Ok(())
+}
+/// Whether rows valid under `old` could be invalid under `new`.
+fn stricter(old: &[Field], new: &[Field]) -> bool {
+    new.iter().any(|field| {
+        !old.iter().any(|previous| {
+            previous.name == field.name
+                && (previous.kind == field.kind || field.kind == FieldType::Any)
+                && (previous.required || !field.required)
+        })
+    })
+}
+/// The indexed field an equality filter can use, with its value.
+fn indexed_filter<'a>(table: &'a Table, filters: &'a [Filter]) -> Option<(&'a str, &'a Value)> {
+    filters.iter().find_map(|filter| {
+        let field = filter.pointer.strip_prefix('/')?;
+        (matches!(filter.operator, Operator::Eq)
+            && !field.contains(['/', '~'])
+            && matches!(
+                filter.value,
+                Value::String(_) | Value::Number(_) | Value::Bool(_)
+            )
+            && table.definition.indexes.iter().any(|name| name == field))
+        .then_some((field, &filter.value))
+    })
 }
 fn validate_value(table: &Table, value: &Value) -> Result<()> {
     if serde_json::to_vec(value)
@@ -622,6 +700,61 @@ fn execute(store: &mut impl Store, command: Command, now: u64) -> Result<Value> 
             }
             Ok(json!({"status":"updated","table":table}))
         }
+        Command::AlterTable {
+            fields,
+            indexes,
+            expected_version,
+            ..
+        } => {
+            if table.version != expected_version {
+                return Ok(json!({"status":"conflict","table":table}));
+            }
+            let mut altered = table.clone();
+            altered.definition.fields = fields;
+            altered.definition.indexes = indexes;
+            validate_definition(&altered.definition)?;
+            if altered.definition == table.definition {
+                return Ok(json!({"status":"unchanged","table":table}));
+            }
+            if stricter(&table.definition.fields, &altered.definition.fields) {
+                let too_large = || {
+                    error(
+                        ErrorCode::InvalidRequest,
+                        "This table has too many records to check against a stricter schema",
+                    )
+                };
+                let mut after: Option<String> = None;
+                let (mut read, mut pages) = (0, 0);
+                loop {
+                    pages += 1;
+                    if pages > MAX_ALTER_PAGES {
+                        return Err(too_large());
+                    }
+                    let page = store.scan(&id, after.as_deref(), MAX_SCAN_SIZE)?;
+                    read += page.rows.len();
+                    if read > MAX_ALTER_ROWS {
+                        return Err(too_large());
+                    }
+                    for row in page.rows.iter().filter(|row| row.live(now)) {
+                        if let Err(problem) = validate_value(&altered, &row.value) {
+                            return Ok(
+                                json!({"status":"incompatible","key":row.key,"reason":problem.message,"table":table}),
+                            );
+                        }
+                    }
+                    match page.rows.last() {
+                        Some(last) if page.more => after = Some(last.key.clone()),
+                        _ => break,
+                    }
+                }
+            }
+            altered.version = table
+                .version
+                .checked_add(1)
+                .ok_or_else(|| error(ErrorCode::Conflict, "Table version exhausted"))?;
+            store.save_table(altered.clone())?;
+            Ok(json!({"status":"updated","table":altered}))
+        }
         Command::Get { key, .. } => {
             if !valid_key(&key) {
                 return Err(error(ErrorCode::InvalidRequest, "Invalid row key"));
@@ -751,7 +884,16 @@ fn execute(store: &mut impl Store, command: Command, now: u64) -> Result<Value> 
             {
                 return Err(error(ErrorCode::InvalidRequest, "Invalid bounded query"));
             }
-            let page = store.scan(&id, query.cursor.as_deref(), MAX_SCAN_SIZE)?;
+            let indexed = match indexed_filter(&table, &query.filters) {
+                Some((field, value)) => {
+                    store.scan_equal(&id, field, value, query.cursor.as_deref(), MAX_SCAN_SIZE)?
+                }
+                None => None,
+            };
+            let page = match indexed {
+                Some(page) => page,
+                None => store.scan(&id, query.cursor.as_deref(), MAX_SCAN_SIZE)?,
+            };
             let source = page.rows;
             let mut rows = Vec::new();
             let mut cursor = None;
@@ -839,14 +981,50 @@ impl Store for MemoryStore {
         Ok(())
     }
     fn scan(&mut self, table: &str, after: Option<&str>, limit: usize) -> Result<ScanPage> {
+        self.scan_where(table, after, limit, |_| true)
+    }
+    fn scan_equal(
+        &mut self,
+        table: &str,
+        field: &str,
+        value: &Value,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Option<ScanPage>> {
+        let indexed = self
+            .tables
+            .get(table)
+            .is_some_and(|t| t.definition.indexes.iter().any(|name| name == field));
+        if !indexed {
+            return Ok(None);
+        }
+        self.scan_where(table, after, limit, |row| {
+            row.value.get(field) == Some(value)
+        })
+        .map(Some)
+    }
+    fn receipt(&mut self, key: &str) -> Result<Option<Receipt>> {
+        Ok(self.receipts.get(key).cloned())
+    }
+    fn save_receipt(&mut self, receipt: Receipt) -> Result<()> {
+        self.receipts.insert(receipt.key.clone(), receipt);
+        Ok(())
+    }
+}
+impl MemoryStore {
+    fn scan_where(
+        &self,
+        table: &str,
+        after: Option<&str>,
+        limit: usize,
+        include: impl Fn(&Row) -> bool,
+    ) -> Result<ScanPage> {
         let mut rows = Vec::new();
         let mut bytes = 0;
         let mut more = false;
-        for (_, row) in self
-            .rows
-            .iter()
-            .filter(|((id, key), _)| id == table && after.is_none_or(|after| key.as_str() > after))
-        {
+        for (_, row) in self.rows.iter().filter(|((id, key), row)| {
+            id == table && after.is_none_or(|after| key.as_str() > after) && include(row)
+        }) {
             let size = serde_json::to_vec(row)
                 .map_err(|_| error(ErrorCode::Storage, "Invalid stored row"))?
                 .len();
@@ -861,12 +1039,5 @@ impl Store for MemoryStore {
             bytes += size;
         }
         Ok(ScanPage { rows, more })
-    }
-    fn receipt(&mut self, key: &str) -> Result<Option<Receipt>> {
-        Ok(self.receipts.get(key).cloned())
-    }
-    fn save_receipt(&mut self, receipt: Receipt) -> Result<()> {
-        self.receipts.insert(receipt.key.clone(), receipt);
-        Ok(())
     }
 }
