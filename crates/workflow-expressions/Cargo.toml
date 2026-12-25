@@ -9,4 +9,4 @@ connector-sdk.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-jsonschema = { version = "=0.62.0", default-features = false }
+jsonschema = { version = "=0.67.0", default-features = false }
